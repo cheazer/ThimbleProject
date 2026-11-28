@@ -1,22 +1,114 @@
-"""Streamlit dashboard. Run from the repo root: streamlit run pipeline/app.py"""
+"""Streamlit dashboard. Run from the repo root: streamlit run pipeline/app.py
 
+One page at a time: Overview, Review, Taxonomy, Papers, History. Details sit
+inside expanders so each page starts short.
+"""
+
+import csv
+import html
+import io
+import os
 import re
 import sys
-from collections import Counter
+import textwrap
 from pathlib import Path
 
 import requests
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from pipeline import db, flagger, llm, orchestrator, review, terms, updater  # noqa: E402
+from pipeline import db, llm, orchestrator, review, terms, updater  # noqa: E402
 from pipeline.extractor import REASONS  # noqa: E402
 
-st.set_page_config(page_title="FairDigit taxonomy demo", layout="wide")
+st.set_page_config(page_title="Addictive design taxonomy", layout="wide")
 
-if not db.db_path().exists():
-    db.reset_and_seed(orchestrator.site_url())
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;1,8..60,400&display=swap');
+:root { --ink:#151B2B; --muted:#5E6A7D; --rule:#D9DEE7; --blue:#2B44C7; --mark:#FFE066; --red:#C0392B; }
+h1, h2, h3, .display, [data-testid="stMetricValue"] {
+  font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif; letter-spacing: -0.015em; }
+.block-container, [data-testid="stMainBlockContainer"] { max-width: 980px; padding-top: 4.6rem; padding-bottom: 5rem; }
+.app-title { font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700; font-size: 2.1rem; line-height: 1.1; letter-spacing: -0.02em; margin: 0; }
+.app-status { color: var(--muted); font-size: .92rem; margin: .4rem 0 1.2rem; }
+
+/* page navigation: a radio styled as underlined tabs */
+[data-testid="stRadio"] [role="radiogroup"] { gap: 1.6rem; border-bottom: 1px solid var(--rule); margin-bottom: 1.4rem; }
+[data-testid="stRadio"] [role="radiogroup"] label { padding: .2rem 0 .6rem; margin: 0 0 -1px; border-bottom: 2px solid transparent; }
+[data-testid="stRadio"] [data-testid="stRadioOption"] > div > div:first-child,
+[data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child { display: none; }
+[data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) { border-bottom-color: var(--blue); }
+[data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p { font-weight: 700; }
+
+/* next step panel (bordered container; the first selector is for newer Streamlit, the second for older) */
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .next-marker),
+[data-testid="stVerticalBlockBorderWrapper"]:has(.next-marker) {
+  border: 0; border-left: 4px solid var(--blue); border-radius: 0; background: #fff; padding: .5rem .8rem .6rem 1.2rem; }
+.next-title { font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700; font-size: 1.55rem; line-height: 1.2; letter-spacing: -0.015em; margin-bottom: .3rem; }
+.next-body { color: var(--muted); max-width: 60ch; margin-bottom: .6rem; }
+
+/* expanders: flat list rows by default, boxed for review items, dashed for candidates */
+[data-testid="stExpander"], [data-testid="stExpander"] details { border-radius: 0; }
+[data-testid="stExpander"] { border: 0; border-bottom: 1px solid var(--rule); background: transparent; }
+[data-testid="stExpander"] details { border: 0; background: transparent; }
+[data-testid="stExpander"] summary { padding: .85rem .2rem; }
+[data-testid="stExpander"]:has(.mk-review) { border: 1px solid var(--rule); border-radius: 10px; background: #fff; margin-bottom: .8rem; }
+[data-testid="stExpander"]:has(.mk-review) summary { padding: .95rem 1.1rem; }
+[data-testid="stExpander"]:has(.mk-candidate) { border: 1px dashed var(--blue); border-radius: 10px; background: #fff; margin: .5rem 0; }
+[data-testid="stExpander"]:has(.mk-candidate) summary { padding: .85rem 1.1rem; }
+[data-testid="stForm"] { border: 0; padding: 0; }
+.stButton > button, [data-testid="stFormSubmitButton"] > button, [data-testid="stDownloadButton"] > button { border-radius: 6px; }
+
+/* evidence: a verified quote is highlighted like marked-up text, a missing one is underlined in red */
+.quote { font-family: "Source Serif 4", Georgia, "Times New Roman", serif; font-size: 1.04rem; line-height: 1.65;
+  margin: 0 0 .15rem 1.75rem; max-width: 62ch; }
+.quote mark { background: linear-gradient(transparent 36%, var(--mark) 36%, var(--mark) 90%, transparent 90%);
+  color: inherit; padding: 0 .08em; }
+.quote .miss { text-decoration: underline wavy var(--red); text-underline-offset: 4px; }
+.qnote { margin: 0 0 1rem 1.75rem; font-size: .82rem; color: var(--muted); }
+.qnote.bad { color: var(--red); }
+
+/* keywords: plain for the seed taxonomy, highlighted when they came from an approved paper */
+.kw { display: inline-block; margin: 0 .35rem .45rem 0; padding: .1rem .55rem; border: 1px solid var(--rule);
+  border-radius: 6px; font-size: .88rem; background: #fff; }
+.kw-new { background: #FFF1A8; border-color: #EBD25F; }
+.muted { color: var(--muted); font-size: .9rem; }
+
+/* key at the bottom of the taxonomy page */
+.key { margin-top: 2.4rem; }
+.key-title { font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700; font-size: 1.1rem; margin-bottom: .8rem; }
+.key-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .9rem 2.2rem; }
+@media (max-width: 760px) { .key-grid { grid-template-columns: 1fr; } }
+.key-row { display: flex; gap: .9rem; align-items: flex-start; font-size: .9rem; line-height: 1.45; }
+.key-sample { flex: 0 0 4.2rem; display: flex; align-items: center; min-height: 1.6rem; }
+.key-sample .kw { margin: 0; }
+.key-box { display: inline-block; width: 3.2rem; height: 1.3rem; border: 1.6px solid var(--blue);
+  border-radius: 6px; background: #fff; }
+.key-box.dashed { border-style: dashed; }
+.key-box.root { background: var(--ink); border-color: var(--ink); }
+.key-line { display: inline-block; width: 3.2rem; border-top: 2px solid var(--blue); }
+.key-line.dashed { border-top-style: dashed; }
+</style>
+"""
+
+
+def db_ready():
+    """True when demo.db exists and has been seeded. An empty file does not count."""
+    if not db.db_path().exists():
+        return False
+    return db.row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sources'") is not None
+
+
+if not db_ready():
+    db.reset_and_seed(os.environ.get("FAKE_SITE_URL", "http://localhost:8001"))
 SITE = orchestrator.site_url()
+START_SITE = "uvicorn fake_site.main:app --port 8001"
+PAGES = ["Overview", "Review", "Taxonomy", "Papers", "History"]
+
+st.markdown(CSS, unsafe_allow_html=True)
 
 
 def md_escape(text):
@@ -24,175 +116,302 @@ def md_escape(text):
     return re.sub(r"([\\`*_{}\[\]()#+\-.!|>~:$])", r"\\\1", text or "")
 
 
+def h(text):
+    return html.escape(str(text if text is not None else ""))
+
+
+def keyword_chips(items):
+    """items: (term, is_new) pairs. Terms can come from a model, so they are escaped."""
+    return "".join(f'<span class="kw{" kw-new" if new else ""}">{h(t)}</span>' for t, new in items)
+
+
+def csv_safe(value):
+    """Stop spreadsheet programs from running a cell that starts like a formula."""
+    value = "" if value is None else str(value)
+    return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
 def flash(msg, kind="success"):
     st.session_state["flash"] = (msg, kind)
 
 
-def site_post(path):
+def site_get(path):
     try:
-        r = requests.post(f"{SITE}{path}", timeout=5)
-        return r.json()
-    except requests.RequestException:
-        flash(f"Fake site not reachable at {SITE}. Start it with: "
-              "uvicorn fake_site.main:app --port 8001", "error")
+        return requests.get(f"{SITE}{path}", timeout=3).json()
+    except (requests.RequestException, ValueError):
         return None
 
+
+def site_post(path):
+    try:
+        return requests.post(f"{SITE}{path}", timeout=5).json()
+    except (requests.RequestException, ValueError):
+        flash(f"The publisher is not running at {SITE}. Start it in a second terminal: {START_SITE}", "error")
+        return None
+
+
+def go_to(page):
+    st.session_state["page"] = page
+
+
+# ---------- actions (each ends with a rerun so the page shows the new state) ----------
+
+def release_batch():
+    r = site_post("/admin/advance")
+    if r:
+        flash(f"Released batch {r['batch']} of {r['max_batch']}. Fetch and analyse papers to collect it.")
+    st.rerun()
+
+
+def fetch_and_analyse():
+    try:
+        with st.spinner("Fetching and analysing. A local model can take a minute per paper."):
+            s = orchestrator.run_pipeline()
+        text = (f"Collected {len(s['included'])}, skipped {len(s['excluded'])}, "
+                f"analysed {len(s['interpreted'])} for you to review.")
+        if s["rescreened"]:
+            text += f" {len(s['rescreened'])} skipped earlier now match the new keywords."
+        flash(text)
+    except requests.RequestException as e:
+        flash(f"Could not reach a service ({e.__class__.__name__}). Check that the publisher is running "
+              "and, if you use a local model, that Ollama is running.", "error")
+    st.rerun()
+
+
+def start_over():
+    db.reset_and_seed(SITE)
+    if site_post("/admin/reset"):
+        flash("Started over. The database is reseeded and the publisher is back at batch 1.")
+    st.session_state["goto"] = "Overview"
+    st.rerun()
+
+
+# ---------- data shared by the pages ----------
+
+site = site_get("/admin/status")
+papers = db.rows("SELECT * FROM papers ORDER BY added_at")
+skipped = db.rows("SELECT * FROM exclusions WHERE active = 1 ORDER BY id")
+pending = review.pending()
+statuses = [r["status"] for r in db.rows("SELECT status FROM review_items")]
+version = db.get_setting("taxonomy_version", 1)
+no_match = [e for e in skipped if e["reason"] == "no_match"]
+waiting = (site["released"] - len(papers) - len(skipped)) if site else 0
+
+if "page" not in st.session_state:
+    st.session_state["page"] = "Overview"
+if "goto" in st.session_state:  # a page change asked for by an action, applied before the page selector is drawn
+    st.session_state["page"] = st.session_state.pop("goto")
 
 # ---------- sidebar ----------
 
 with st.sidebar:
-    st.header("FairDigit demo")
-    st.caption("Synthetic data only. This tool does not decide legality.")
-    reviewer = st.text_input("Reviewer name", value=st.session_state.get("reviewer", "reviewer 1"))
+    reviewer = st.text_input("Your name", value=st.session_state.get("reviewer", "reviewer 1"),
+                             help="Saved with every decision you make.")
     st.session_state["reviewer"] = reviewer
+    with st.expander("Demo controls"):
+        if st.button("Release next batch", key="ctl-release",
+                     disabled=not site or site["batch"] >= site["max_batch"]):
+            release_batch()
+        if st.button("Fetch and analyse papers", key="ctl-fetch", disabled=site is None):
+            fetch_and_analyse()
+        if st.button("Start over", key="ctl-reset"):
+            start_over()
+        st.caption("Start over wipes the database and rewinds the publisher to batch 1.")
+    with st.expander("About this demo"):
+        st.write("Agents collect new papers and suggest changes to a taxonomy of addictive design. "
+                 "You check the evidence and approve or reject, and nothing changes without your approval.")
+        st.caption("All data is synthetic. This tool does not decide what is lawful.")
 
-    if st.button("Run pipeline", type="primary", use_container_width=True):
-        try:
-            s = orchestrator.run_pipeline()
-            flash(f"Included {len(s['included'])}, excluded {len(s['excluded'])}, "
-                  f"interpreted {len(s['interpreted'])}, re-screened {len(s['rescreened'])}.")
-        except requests.RequestException:
-            flash(f"Fake site not reachable at {SITE}. Start it with: "
-                  "uvicorn fake_site.main:app --port 8001", "error")
-        st.rerun()
-    if st.button("Publish next batch", use_container_width=True):
-        r = site_post("/admin/advance")
-        if r:
-            flash(f"Fake site now shows batch {r['batch']} of {r['max_batch']}. Run the pipeline to fetch it.")
-        st.rerun()
-    if st.button("Reset demo", use_container_width=True):
-        db.reset_and_seed(SITE)
-        if site_post("/admin/reset"):
-            flash("Database reseeded and fake site reset to batch 1.")
-        st.rerun()
+# ---------- header and navigation ----------
 
-    st.divider()
-    try:
-        status = requests.get(f"{SITE}/admin/status", timeout=2).json()
-        st.write(f"Fake site: batch {status['batch']} of {status['max_batch']}")
-    except requests.RequestException:
-        st.write(":red[Fake site not reachable]")
-    st.write(f"LLM mode: `{llm.mode()}`")
-    st.write(f"Taxonomy version: {db.get_setting('taxonomy_version', 1)}")
+st.markdown('<div class="app-title">Addictive design taxonomy</div>', unsafe_allow_html=True)
+publisher = f"batch {site['batch']} of {site['max_batch']}" if site else "not running"
+st.markdown(f'<div class="app-status">Taxonomy version {version}. Publisher {h(publisher)}. '
+            f'AI mode: {h(llm.mode())}.</div>', unsafe_allow_html=True)
+
+
+def nav_label(p):
+    return f"Review ({len(pending)})" if p == "Review" and pending else p
+
+
+page = st.radio("Page", PAGES, horizontal=True, key="page", format_func=nav_label, label_visibility="collapsed")
 
 if "flash" in st.session_state:
     msg, kind = st.session_state.pop("flash")
     getattr(st, kind)(msg)
 
-st.title("Addictive design taxonomy: living update demo")
+# ---------- Overview ----------
 
-n_pending = len(review.pending())
-tabs = st.tabs(["Pipeline", f"Review queue ({n_pending})", "Taxonomy", "Search terms",
-                "Activity log", "Flag an app"])
 
-# ---------- Pipeline ----------
+def next_step():
+    """One panel that says what to do now, with the button for it."""
+    actions = []  # (label, key, primary, kind, target); kind is "run" or "go"
+    code = None
+    if site is None:
+        title, body = "The publisher is not running", "Start it in a second terminal, then reload this page."
+        code = START_SITE
+    elif waiting < 0:
+        title = "The publisher and the database are out of sync"
+        body = ("The publisher has fewer papers than we already collected, which usually means it was "
+                "restarted. Start over to sync them.")
+        actions = [("Start over", "hero-reset", True, "run", start_over)]
+    elif waiting > 0:
+        title = "New papers are waiting on the publisher"
+        body = "Fetch them to screen out the unusable ones and get taxonomy suggestions."
+        actions = [("Fetch and analyse papers", "hero-fetch", True, "run", fetch_and_analyse)]
+    elif pending:
+        n = len(pending)
+        title = f"{n} paper{'s' if n != 1 else ''} to review"
+        body = "Check the evidence behind each suggestion, then approve or reject."
+        actions = [("Start reviewing", "hero-review", True, "go", "Review")]
+    else:
+        title = "Nothing to review right now"
+        can_release = site["batch"] < site["max_batch"]
+        body = ("Approved keywords widen the search. Fetch again to re-check the "
+                f"{len(no_match)} paper{'s' if len(no_match) != 1 else ''} skipped for no match."
+                if no_match else "")
+        if can_release:
+            actions.append(("Release next batch", "hero-release", True, "run", release_batch))
+        if no_match:
+            actions.append(("Re-check skipped papers", "hero-recheck", not can_release, "run", fetch_and_analyse))
+        actions.append(("View taxonomy", "hero-tax", not actions, "go", "Taxonomy"))
+        if not can_release:
+            actions.append(("Start over", "hero-reset", False, "run", start_over))
+            body = (body + " " if body else "") + ("All batches are collected and reviewed. Start over wipes "
+                                                    "the database and rewinds the publisher to batch 1, so you "
+                                                    "can run the demo again.")
 
-with tabs[0]:
-    papers = db.rows("SELECT * FROM papers ORDER BY added_at")
-    excl = db.rows("SELECT * FROM exclusions ORDER BY id")
-    active = [e for e in excl if e["active"]]
-    items = db.rows("SELECT status FROM review_items")
-    c = st.columns(5)
-    c[0].metric("Papers seen", len(papers) + len(active))
-    c[1].metric("Included", len(papers))
-    c[2].metric("Excluded", len(active))
-    c[3].metric("Pending review", sum(i["status"] == "pending" for i in items))
-    c[4].metric("Approved", sum(i["status"] == "approved" for i in items))
+    with st.container(border=True):
+        st.markdown(f'<div class="next-marker"></div><div class="next-title">{h(title)}</div>'
+                    f'<div class="next-body">{h(body)}</div>', unsafe_allow_html=True)
+        if code:
+            st.code(code, language="bash")
+        cols = st.columns([2] * len(actions) + [max(1, 7 - 2 * len(actions))]) if actions else []
+        for col, (label, key, primary, kind, target) in zip(cols, actions):
+            kwargs = dict(key=key, type="primary" if primary else "secondary")
+            if kind == "go":
+                col.button(label, on_click=go_to, args=(target,), **kwargs)
+            elif col.button(label, **kwargs):
+                target()
 
-    tdm = [e for e in active if e["reason"] == "tdm_opt_out"]
-    if tdm:
-        st.warning("**TDM opt-out respected** for " + ", ".join(
-            f"{e['paper_ref']} ({e['detail']})" for e in tdm)
-            + ". Nothing from these pages was downloaded or stored.")
 
-    st.subheader("Exclusions by reason")
-    counts = Counter(e["reason"] for e in active)
-    st.dataframe([{"reason": REASONS[r], "count": n} for r, n in counts.most_common()], hide_index=True)
-    st.dataframe([{"paper": e["paper_ref"], "title": e["title"], "reason": REASONS[e["reason"]],
-                   "detail": e["detail"], "time": e["time"]} for e in active], hide_index=True)
-    rescreened = [e for e in excl if not e["active"]]
-    if rescreened:
-        st.caption("Re-screened and later included after the search terms grew: "
-                   + ", ".join(e["paper_ref"] for e in rescreened))
+if page == "Overview":
+    next_step()
+    st.write("")
+    m = st.columns(4)
+    m[0].metric("Collected", len(papers))
+    m[1].metric("Skipped", len(skipped))
+    m[2].metric("Waiting for review", len(pending))
+    m[3].metric("Approved", statuses.count("approved"))
 
-    st.subheader("Included papers (metadata and abstract only)")
-    st.dataframe([{"paper": p["id"], "title": p["title"], "published": p["published"], "doi": p["doi"],
-                   "matched terms": ", ".join(p["matched_terms"] or [])} for p in papers], hide_index=True)
+    changes = db.rows("SELECT paper_id, detail FROM events WHERE agent = 'updater' AND action = 'taxonomy change' "
+                      "ORDER BY id DESC LIMIT 8")
+    st.write("")
+    if changes:
+        with st.expander(f"Recent taxonomy changes ({len(changes)})"):
+            for c in changes:
+                st.markdown(f"**{md_escape(c['paper_id'])}** {md_escape(c['detail'])}")
+    with st.expander("How this demo works"):
+        st.markdown(
+            "1. The publisher releases papers in batches, like a journal database would.\n"
+            "2. The collector screens each paper (duplicates, retractions, language, publisher opt-outs) "
+            "and a model suggests a category, keywords and a supporting quote.\n"
+            "3. You check each quote against the abstract and approve or reject.\n"
+            "4. Approved keywords go into the taxonomy and widen the next search.")
 
-# ---------- Review queue ----------
+# ---------- Review ----------
 
-with tabs[1]:
-    st.caption("Evidence first: check each quote against the abstract before reading the model's proposal. "
-               "Keywords whose quote failed the check start unticked.")
-    cats = db.rows("SELECT id, name FROM categories ORDER BY name")
-    names = {c["id"]: c["name"] for c in cats}
-    pend = review.pending()
-    if not pend:
-        st.info("Nothing to review. Run the pipeline to fetch new papers.")
-    for it in pend:
-        interp = it["interpretation"]
+cats = db.rows("SELECT id, name FROM categories ORDER BY name")
+names = {c["id"]: c["name"] for c in cats}
+
+
+def review_item(it, expanded):
+    interp = it["interpretation"]
+    proposed = interp["category"]
+    label = (f"New category: {interp['new_category_name']}" if proposed == "NEW" else names.get(proposed, proposed))
+    title = f"{md_escape(it['title'])}  :gray[suggests {md_escape(label)}, confidence {interp['confidence']:.2f}]"
+    with st.expander(title, expanded=expanded):
+        st.markdown('<span class="mk-review"></span>', unsafe_allow_html=True)
+        st.caption(f"{it['paper_id']}, DOI {it['doi'] or 'none'}, [open on publisher]({it['url']})")
+        st.markdown(f"<span class='muted'>Rule that may be relevant: {h(interp['provision'])}</span>",
+                    unsafe_allow_html=True)
+        for w in it["warnings"]:
+            (st.error if w["level"] == "error" else st.warning)(w["message"])
+
         with st.form(f"review-{it['id']}"):
-            st.subheader(it["title"])
-            st.caption(f"{it['paper_id']} | DOI {it['doi']} | {it['url']}")
-
-            st.markdown("**1. Evidence: quotes the model says support each keyword**")
+            t_evidence, t_summary, t_abstract = st.tabs(["Evidence", "AI summary", "Abstract"])
             ticks = {}
-            for i, kw in enumerate(interp["keywords"]):
-                ticks[kw["term"]] = st.checkbox(f"Approve keyword: {kw['term']}", value=kw["quote_ok"],
-                                                key=f"kw-{it['id']}-{i}")
-                st.markdown("> " + (md_escape(kw["quote"]) or "(no quote)"))
-                st.markdown(":green[Quote found word for word in the abstract]" if kw["quote_ok"]
-                            else ":red[Quote NOT found in the abstract]")
-            if not interp["keywords"]:
-                st.write("No keywords proposed.")
-            with st.expander("Full abstract (untrusted text)"):
+            with t_evidence:
+                st.caption("Quotes the AI says support each keyword. Tick the keywords to add.")
+                for i, kw in enumerate(interp["keywords"]):
+                    ticks[kw["term"]] = st.checkbox(f"**{md_escape(kw['term'])}**", value=kw["quote_ok"],
+                                                    key=f"kw-{it['id']}-{i}")
+                    quote = h(kw["quote"]) or "(no quote)"
+                    if kw["quote_ok"]:
+                        shown = f"<mark>{quote}</mark>"
+                        note_html = '<div class="qnote">Found word for word in the abstract</div>'
+                    else:
+                        shown = f'<span class="miss">{quote}</span>'
+                        note_html = ('<div class="qnote bad">Not found in the abstract. '
+                                     'Check it before approving.</div>')
+                    st.markdown(f'<div class="quote">{shown}</div>{note_html}', unsafe_allow_html=True)
+                if not interp["keywords"]:
+                    st.write("No keywords proposed.")
+            with t_summary:
+                st.caption("Written by a model, so check it against the abstract.")
+                st.write(md_escape(interp["summary"]) or "(no summary)")
+            with t_abstract:
+                st.caption("Untrusted text from the publisher.")
                 st.text(it["abstract"])
 
-            st.markdown("**2. Model proposal (AI generated, check before approving)**")
-            st.write(md_escape(interp["summary"]) or "(no summary)")
-            proposed = interp["category"]
-            label = (f"NEW: {interp['new_category_name']}" if proposed == "NEW"
-                     else f"{names.get(proposed, proposed)} ({proposed})")
-            c1, c2, c3 = st.columns(3)
-            c1.write(f"Category: {label}")
-            c2.write(f"Provision that may be relevant: {interp['provision']}")
-            c3.write(f"Confidence: {interp['confidence']:.2f}")
-            for w in it["warnings"]:
-                (st.error if w["level"] == "error" else st.warning)(w["message"])
-
-            st.markdown("**3. Your decision**")
             options = (["NEW"] if proposed == "NEW" else []) + [c["id"] for c in cats]
             index = options.index(proposed) if proposed in options else 0
-            category = st.selectbox("Category", options, index=index, key=f"cat-{it['id']}",
-                                    format_func=lambda x: label if x == "NEW" else f"{names[x]} ({x})")
+            left, right = st.columns(2)
+            category = left.selectbox("Put it under", options, index=index, key=f"cat-{it['id']}",
+                                      format_func=lambda x: label if x == "NEW" else names[x])
+            note = right.text_input("Note (optional)", key=f"note-{it['id']}")
             new_name = new_def = ""
             if proposed == "NEW":
-                new_name = st.text_input("New category name (used if NEW is kept)", interp["new_category_name"],
-                                         key=f"name-{it['id']}")
-                new_def = st.text_input("New category definition", interp["new_category_definition"],
-                                        key=f"def-{it['id']}")
-            note = st.text_input("Note (optional)", key=f"note-{it['id']}")
+                new_name = left.text_input("Name for the new category", interp["new_category_name"],
+                                           key=f"name-{it['id']}")
+                new_def = right.text_input("Definition for the new category", interp["new_category_definition"],
+                                           key=f"def-{it['id']}")
             b1, b2, _ = st.columns([1, 1, 4])
             approve = b1.form_submit_button("Approve", type="primary")
             reject = b2.form_submit_button("Reject")
             if approve or reject:
                 chosen = [t for t, on in ticks.items() if on]
-                review.decide(it["id"], bool(approve), chosen, category, reviewer, note, new_name, new_def)
-                if approve:
-                    changes = updater.apply(it["id"])
-                    flash(f"Approved {it['paper_id']}. Taxonomy changes: " + ("; ".join(changes) or "none"))
-                else:
-                    flash(f"Rejected {it['paper_id']}. No taxonomy change.", "info")
+                try:
+                    review.decide(it["id"], bool(approve), chosen, category, reviewer, note, new_name, new_def)
+                    if approve:
+                        changes = updater.apply(it["id"])
+                        flash(f"Approved {it['paper_id']}. Taxonomy changes: " + ("; ".join(changes) or "none"))
+                    else:
+                        flash(f"Rejected {it['paper_id']}. The taxonomy did not change.", "info")
+                except ValueError as e:
+                    flash(str(e), "error")
                 st.rerun()
+
+
+if page == "Review":
+    if not pending:
+        st.markdown("**Nothing to review.** New papers appear here after you fetch them on the Overview page. "
+                    "To run the demo again, use Start over there.")
+    else:
+        st.markdown(f"<span class='muted'>{len(pending)} waiting. Open a paper to see the evidence.</span>",
+                    unsafe_allow_html=True)
+        for i, it in enumerate(pending):
+            review_item(it, expanded=i == 0)
 
     done = review.decided()
     if done:
-        with st.expander(f"Decided items ({len(done)})"):
-            st.dataframe([{"paper": d["paper_id"], "title": d["title"], "status": d["status"],
-                           "reviewer": d["reviewer"], "keywords": ", ".join(d["decision"]["keywords"]),
-                           "dropped": ", ".join(d["decision"]["dropped_keywords"]),
-                           "category": d["decision"]["category"], "note": d["decision"]["note"],
-                           "time": d["decided_at"]} for d in done], hide_index=True)
+        st.write("")
+        with st.expander(f"Already reviewed ({len(done)})"):
+            st.dataframe([{"Paper": d["paper_id"], "Title": d["title"], "Decision": d["status"],
+                           "Reviewer": d["reviewer"], "Keywords added": ", ".join(d["decision"]["keywords"]),
+                           "Keywords dropped": ", ".join(d["decision"]["dropped_keywords"]),
+                           "Category": d["decision"]["category"], "Note": d["decision"]["note"],
+                           "Time": d["decided_at"]} for d in done], hide_index=True)
 
 # ---------- Taxonomy ----------
 
@@ -201,25 +420,158 @@ def cite_text(c):
     return f"{c['paper_id']}: {c['title']}" + (f" (DOI {c['doi']})" if c.get("doi") else "")
 
 
-with tabs[2]:
-    st.write(f"**Version {db.get_setting('taxonomy_version', 1)}**. Canonical categories need a definition "
-             "and at least one citation. New categories start as candidates until a person promotes them.")
+def cite_md(c):
+    """Seed sources are real papers, so their DOI links work. Demo papers have made-up DOIs."""
+    text = f"{md_escape(c['paper_id'])}: {md_escape(c['title'])}"
+    if c.get("doi") and not str(c["paper_id"]).startswith("syn-"):
+        return f"{text} ([DOI](https://doi.org/{c['doi']}))"
+    return text + (f" (DOI {md_escape(c['doi'])})" if c.get("doi") else "")
+
+
+def taxonomy_csv(all_cats, all_kws):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["category_id", "category", "status", "definition", "keyword", "keyword_origin",
+                "keyword_cited_by", "category_sources"])
+    for c in all_cats:
+        sources = "; ".join(cite_text(x) for x in c["citations"])
+        mine = [k for k in all_kws if k["category_id"] == c["id"]] or [None]
+        for k in mine:
+            w.writerow([csv_safe(v) for v in (
+                c["id"], c["name"], c["status"], c["definition"], k["term"] if k else "",
+                k["origin"] if k else "", "; ".join(x["paper_id"] for x in k["citations"]) if k else "", sources)])
+    return "\ufeff" + buf.getvalue()
+
+
+def dot_label(text, width=None, limit=160):
+    """Make model-written text safe inside a quoted Graphviz string, wrapped onto lines of `width`."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    lines = textwrap.wrap(text, width) if width else [text]
+    return "\\n".join(l.replace("\\", "\\\\").replace('"', '\\"') for l in lines) or " "
+
+
+def taxonomy_dot(rows, show_keywords=True, as_tree=False):
+    """A map of the taxonomy: root, then categories, then keywords. Ids are made up here, never taken from data."""
+    if as_tree:
+        graph, wrap, gap = "rankdir=LR, ranksep=0.5, nodesep=0.05, splines=curved", 26, 3
+    else:
+        graph, wrap, gap = "layout=twopi, root=root, ranksep=1.1, overlap=false, splines=true", 18, 1
+    out = ['digraph taxonomy {',
+           f'  graph [{graph}, bgcolor="transparent", pad=0.2];',
+           '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=12, color="#D9DEE7", '
+           'fillcolor="#FFFFFF", fontcolor="#151B2B", margin="0.12,0.05"];',
+           '  edge [arrowhead=none, color="#B8C0CE", penwidth=1.2];',
+           f'  root [label="Addictive design\\nversion {int(version)}", fillcolor="#151B2B", '
+           'color="#151B2B", fontcolor="#FFFFFF", fontname="Helvetica-Bold", fontsize=15, margin="0.2,0.1"];']
+    for i, (c, mine) in enumerate(rows):
+        candidate = c["status"] == "candidate"
+        style = "rounded,dashed,filled" if candidate else "rounded,filled"
+        label = f'{dot_label(c["name"], wrap)}\\n{len(mine)} keyword{"s" if len(mine) != 1 else ""}'
+        tip = dot_label(c["definition"] or "No definition yet", limit=300)
+        out.append(f'  c{i} [label="{label}", tooltip="{tip}", style="{style}", color="#2B44C7", penwidth=1.6, '
+                   'fontname="Helvetica-Bold", fontsize=14];')
+        out.append(f'  root -> c{i} [color="#2B44C7", penwidth=1.6, minlen={gap}{", style=dashed" if candidate else ""}];')
+        if not show_keywords:
+            continue
+        for j, k in enumerate(mine):
+            new = k["origin"] != "seed taxonomy"
+            cited = "; ".join(x["paper_id"] for x in k["citations"])
+            tip = dot_label(f"Cited by {cited}" if cited else "Seed taxonomy", limit=200)
+            colours = ', fillcolor="#FFF1A8", color="#EBD25F"' if new else ""
+            out.append(f'  k{i}_{j} [label="{dot_label(k["term"], 24)}", tooltip="{tip}"{colours}];')
+            out.append(f'  c{i} -> k{i}_{j};')
+    out.append("}")
+    return "\n".join(out)
+
+KEY_HTML = """
+<div class="key">
+  <div class="key-title">Key</div>
+  <div class="key-grid">
+    <div class="key-row"><span class="key-sample"><span class="key-box"></span></span>
+      <span><b>Solid outline</b> is a canonical category. It is part of the starting (seed) taxonomy or a person
+      has promoted it.</span></div>
+    <div class="key-row"><span class="key-sample"><span class="key-box dashed"></span></span>
+      <span><b>Dashed outline</b> is a candidate category. It was suggested from an approved paper and is
+      waiting for a person to promote it in the List tab, where it also has a blue "candidate" tag.</span></div>
+    <div class="key-row"><span class="key-sample"><span class="kw kw-new">keyword</span></span>
+      <span><b>Highlighted keyword</b> was added from a paper you approved. It also widens the collector's
+      search. Highlighted search terms follow the same rule.</span></div>
+    <div class="key-row"><span class="key-sample"><span class="kw">keyword</span></span>
+      <span><b>Plain keyword</b> comes from the starting (seed) taxonomy.</span></div>
+    <div class="key-row"><span class="key-sample"><span class="key-line dashed"></span></span>
+      <span><b>Dashed line</b> on the map links the centre to a candidate category. Solid lines link
+      canonical categories.</span></div>
+    <div class="key-row"><span class="key-sample"><span class="key-box root"></span></span>
+      <span><b>Dark box</b> at the centre of the map is the whole taxonomy and its version number. The number
+      on each category is how many keywords it has.</span></div>
+  </div>
+  <div class="muted" style="margin-top:.9rem">On the map, hover over a category for its definition or over a
+  keyword for the papers that cited it.</div>
+</div>
+"""
+
+
+if page == "Taxonomy":
+    all_cats = db.rows("SELECT * FROM categories ORDER BY CASE status WHEN 'candidate' THEN 0 ELSE 1 END, "
+                       "created_at, name")
+    all_kws = db.rows("SELECT * FROM keywords ORDER BY id")
     for p in updater.validate():
         st.error(p)
-    kws = db.rows("SELECT * FROM keywords ORDER BY id")
-    for c in db.rows("SELECT * FROM categories ORDER BY status DESC, created_at, name"):
-        tag = ":green[canonical]" if c["status"] == "canonical" else ":orange[candidate]"
-        with st.expander(f"{c['name']} ({c['id']})  {tag}", expanded=c["status"] == "candidate"):
-            st.write(c["definition"] or ":red[no definition]")
-            st.dataframe([{"keyword": k["term"], "origin": k["origin"],
-                           "citations": "; ".join(x["paper_id"] for x in k["citations"])}
-                          for k in kws if k["category_id"] == c["id"]], hide_index=True)
-            if c["provisions"]:
-                st.write("Provisions that may be relevant (for legal review): " + ", ".join(
-                    f"{p['provision']} (from {p['paper_id']})" for p in c["provisions"]))
-            st.caption("Citations: " + " | ".join(cite_text(x) for x in c["citations"]))
-            if c["status"] == "candidate":
-                if st.button("Promote to canonical", key=f"promote-{c['id']}"):
+
+    left, right = st.columns([3, 1])
+    q = left.text_input("Search", placeholder="Search categories and keywords", label_visibility="collapsed",
+                        key="tax_q").strip().lower()
+    right.download_button("Download as CSV", taxonomy_csv(all_cats, all_kws), file_name=f"taxonomy_v{version}.csv",
+                          mime="text/csv", key="tax_csv")
+
+    rows = []
+    for c in all_cats:
+        mine = [k for k in all_kws if k["category_id"] == c["id"]]
+        if q and q not in (c["name"] + " " + (c["definition"] or "")).lower() \
+                and not any(q in k["term"].lower() for k in mine):
+            continue
+        rows.append((c, mine))
+
+    tab_map, tab_list = st.tabs(["Map", "List"])
+
+    with tab_map:
+        if not rows:
+            st.write("Nothing matches that search.")
+        else:
+            o1, o2, _ = st.columns([1, 1, 2])
+            show_kw = o1.toggle("Show keywords", value=True, key="map_kw")
+            as_tree = o2.toggle("Show as tree", value=False, key="map_tree")
+            st.graphviz_chart(taxonomy_dot(rows, show_kw, as_tree))
+
+    with tab_list:
+        if not rows:
+            st.write("Nothing matches that search.")
+        for c, mine in rows:
+            candidate = c["status"] == "candidate"
+            tag = "  :blue[candidate]" if candidate else ""
+            with st.expander(f"{md_escape(c['name'])}  :gray[{len(mine)} keywords]{tag}",
+                             expanded=bool(q) or candidate):
+                if candidate:
+                    st.markdown('<span class="mk-candidate"></span>', unsafe_allow_html=True)
+                    st.caption("Suggested from a paper. It becomes canonical when a person promotes it.")
+                st.write(md_escape(c["definition"]) if c["definition"] else ":red[No definition yet]")
+                st.markdown(keyword_chips((k["term"], k["origin"] != "seed taxonomy") for k in mine),
+                            unsafe_allow_html=True)
+                if c["provisions"]:
+                    st.markdown("<span class='muted'>Rules that may be relevant (for legal review): "
+                                + h(", ".join(f"{p['provision']} (from {p['paper_id']})" for p in c["provisions"]))
+                                + "</span>", unsafe_allow_html=True)
+                t_src, t_kw = st.tabs(["Sources", "Keyword citations"])
+                with t_src:
+                    for x in c["citations"]:
+                        st.markdown("- " + cite_md(x))
+                with t_kw:
+                    st.dataframe([{"Keyword": k["term"], "Where it came from": k["origin"],
+                                   "Cited by": "; ".join(x["paper_id"] for x in k["citations"])} for k in mine],
+                                 hide_index=True)
+                if candidate and st.button("Promote to canonical", key=f"promote-{c['id']}"):
                     try:
                         v = updater.promote(c["id"], reviewer)
                         flash(f"{c['name']} is now canonical. Taxonomy version {v}.")
@@ -227,43 +579,67 @@ with tabs[2]:
                         flash(str(e), "error")
                     st.rerun()
 
-# ---------- Search terms ----------
-
-with tabs[3]:
     tl = terms.search_terms()
-    st.write(f"The scraper looks for **{len(tl)} terms** in each paper's title and abstract: "
-             "seed terms plus every keyword in the taxonomy. Approved keywords widen the next search.")
-    approved = [t for t in tl if t["origin"].startswith("approved")]
-    if approved:
-        st.success("Added by approved keywords: " + ", ".join(f"{t['term']} ({t['origin']})" for t in approved))
-    st.dataframe(tl, hide_index=True)
+    added = [t for t in tl if t["origin"].startswith("approved")]
+    st.write("")
+    with st.expander(f"Search terms the collector uses ({len(tl)})"):
+        st.write("The collector looks for these in each paper's title and abstract. They are the seed terms plus "
+                 "every keyword in the taxonomy, so approved keywords widen the next search.")
+        if added:
+            st.markdown(keyword_chips((t["term"], True) for t in added), unsafe_allow_html=True)
+            st.caption("Highlighted terms were added by approved keywords.")
+        st.dataframe([{"Term": t["term"], "Where it came from": t["origin"]} for t in tl], hide_index=True)
 
-# ---------- Activity log ----------
+    st.markdown(KEY_HTML, unsafe_allow_html=True)
 
-with tabs[4]:
-    agents = ["all", "extractor", "interpreter", "reviewer", "updater", "orchestrator", "system"]
-    pick = st.selectbox("Agent", agents)
-    ev = db.rows("SELECT time, agent, action, paper_id AS paper, detail FROM events ORDER BY id DESC")
-    st.dataframe([e for e in ev if pick == "all" or e["agent"] == pick], hide_index=True)
+# ---------- Papers ----------
 
-# ---------- Flag an app ----------
+if page == "Papers":
+    tab_in, tab_out = st.tabs(["Collected", "Skipped"])
+    with tab_in:
+        st.markdown(f"<span class='muted'>{len(papers)} collected. Only metadata and the abstract are stored, "
+                    "never the full text.</span>", unsafe_allow_html=True)
+        f = st.text_input("Filter", placeholder="Filter by title or keyword", label_visibility="collapsed",
+                          key="paper_q").strip().lower()
+        if not papers:
+            st.write("Nothing collected yet. Fetch papers from the Overview page.")
+        for p in papers:
+            matched = p["matched_terms"] or []
+            if f and f not in p["title"].lower() and not any(f in t.lower() for t in matched):
+                continue
+            with st.expander(f"{md_escape(p['title'])}  :gray[{p['id']}]"):
+                authors = ", ".join(p["authors"]) if isinstance(p["authors"], list) else (p["authors"] or "")
+                st.caption(f"{authors}, published {p['published']}, DOI {p['doi'] or 'none'}, "
+                           f"[open on publisher]({p['url']})")
+                if matched:
+                    st.markdown(keyword_chips((t, False) for t in matched), unsafe_allow_html=True)
+                    st.caption("Search terms found in this paper")
+                st.text(p["abstract"])
+        rechecked = db.rows("SELECT paper_ref FROM exclusions WHERE active = 0")
+        if rechecked:
+            st.caption("Skipped at first, then collected after new keywords were approved: "
+                       + ", ".join(e["paper_ref"] for e in rechecked))
+    with tab_out:
+        optout = [e["paper_ref"] for e in skipped if e["reason"] == "tdm_opt_out"]
+        if optout:
+            st.warning("The publisher has opted out of text and data mining for " + ", ".join(optout)
+                       + ". We respected that and stored nothing from those papers.")
+        if not skipped:
+            st.write("Nothing skipped yet.")
+        for reason in sorted({e["reason"] for e in skipped},
+                             key=lambda r: -sum(e["reason"] == r for e in skipped)):
+            group = [e for e in skipped if e["reason"] == reason]
+            with st.expander(f"{REASONS[reason]}  :gray[{len(group)}]"):
+                st.dataframe([{"Paper": e["paper_ref"], "Title": e["title"], "Detail": e["detail"]}
+                              for e in group], hide_index=True)
 
-with tabs[5]:
-    st.write("Describe what you see in an app. The description is matched against taxonomy keywords, "
-             "including ones added today. Matching is by keyword only.")
-    example = ("Videos autoplay one after another with no stopping cue. A streak counter warns you "
-               "before you lose it. Stories are ephemeral content that vanishes after 24 hours.")
-    desc = st.text_area("App description (synthetic example)", example, height=100)
-    if st.button("Check against taxonomy"):
-        hits = flagger.flag(desc)
-        if not hits:
-            st.write("No taxonomy keywords found in the description.")
-        for h in hits:
-            tag = "canonical" if h["status"] == "canonical" else "candidate, not yet canonical"
-            with st.container(border=True):
-                st.markdown(f"**{h['name']}** ({tag})")
-                st.write("Matched keywords: " + ", ".join(h["keywords"]))
-                if h["provisions"]:
-                    st.write("Provisions that may be relevant: " + ", ".join(h["provisions"]))
-                st.caption("Supporting sources: " + ", ".join(h["citations"]))
-        st.info(flagger.DISCLAIMER)
+# ---------- History ----------
+
+if page == "History":
+    who = st.selectbox("Show", ["everyone", "extractor", "interpreter", "reviewer", "updater",
+                                "orchestrator", "system"])
+    ev = db.rows("SELECT time AS Time, agent AS Who, action AS Action, paper_id AS Paper, detail AS Detail "
+                 "FROM events ORDER BY id DESC")
+    ev = [e for e in ev if who == "everyone" or e["Who"] == who]
+    st.markdown(f"<span class='muted'>{len(ev)} events, newest first.</span>", unsafe_allow_html=True)
+    st.dataframe(ev, hide_index=True)
