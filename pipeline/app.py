@@ -1,7 +1,8 @@
 """Streamlit dashboard. Run from the repo root: streamlit run pipeline/app.py
 
-One page at a time: Overview, Review, Taxonomy, Papers, History. Details sit
-inside expanders so each page starts short.
+FairDigit Research Hub. One page at a time: Home, New papers, Waiting for review,
+Saved for later, Rejected papers, All papers, Taxonomy, History. Details sit inside expanders so
+each page starts short.
 """
 
 import csv
@@ -9,8 +10,10 @@ import html
 import io
 import os
 import re
+import sqlite3
 import sys
 import textwrap
+from urllib.parse import urlencode
 from pathlib import Path
 
 import requests
@@ -20,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pipeline import db, llm, orchestrator, review, terms, updater  # noqa: E402
 from pipeline.extractor import REASONS  # noqa: E402
 
-st.set_page_config(page_title="Addictive design taxonomy", layout="wide")
+st.set_page_config(page_title="FairDigit Research Hub", page_icon="\U0001F4C4", layout="wide")
 
 CSS = """
 <style>
@@ -28,18 +31,19 @@ CSS = """
 :root { --ink:#151B2B; --muted:#5E6A7D; --rule:#D9DEE7; --blue:#2B44C7; --mark:#FFE066; --red:#C0392B; }
 h1, h2, h3, .display, [data-testid="stMetricValue"] {
   font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif; letter-spacing: -0.015em; }
-.block-container, [data-testid="stMainBlockContainer"] { max-width: 980px; padding-top: 4.6rem; padding-bottom: 5rem; }
+.block-container, [data-testid="stMainBlockContainer"] { max-width: 1180px; padding-top: 4.6rem; padding-bottom: 5rem; }
 .app-title { font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
   font-weight: 700; font-size: 2.1rem; line-height: 1.1; letter-spacing: -0.02em; margin: 0; }
 .app-status { color: var(--muted); font-size: .92rem; margin: .4rem 0 1.2rem; }
 
-/* page navigation: a radio styled as underlined tabs */
-[data-testid="stRadio"] [role="radiogroup"] { gap: 1.6rem; border-bottom: 1px solid var(--rule); margin-bottom: 1.4rem; }
-[data-testid="stRadio"] [role="radiogroup"] label { padding: .2rem 0 .6rem; margin: 0 0 -1px; border-bottom: 2px solid transparent; }
-[data-testid="stRadio"] [data-testid="stRadioOption"] > div > div:first-child,
-[data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child { display: none; }
-[data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) { border-bottom-color: var(--blue); }
-[data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p { font-weight: 700; }
+/* page navigation: a radio styled as underlined tabs (only the one with key "page") */
+.st-key-page [data-testid="stRadio"] [role="radiogroup"] { gap: 1.5rem; border-bottom: 1px solid var(--rule); margin-bottom: 1.4rem; flex-wrap: wrap; }
+.st-key-page [data-testid="stRadio"] [role="radiogroup"] label { padding: .2rem 0 .6rem; margin: 0 0 -1px; border-bottom: 2px solid transparent; }
+.st-key-page [data-testid="stRadio"] [data-testid="stRadioOption"] > div > div:first-child,
+.st-key-page [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child { display: none; }
+.st-key-page [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) { border-bottom-color: var(--blue); }
+.st-key-page [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p { font-weight: 700; }
+.st-key-page [data-testid="stRadioGroup"] > div p::after { vertical-align: 1px; }
 
 /* next step panel (bordered container; the first selector is for newer Streamlit, the second for older) */
 [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .next-marker),
@@ -49,13 +53,11 @@ h1, h2, h3, .display, [data-testid="stMetricValue"] {
   font-weight: 700; font-size: 1.55rem; line-height: 1.2; letter-spacing: -0.015em; margin-bottom: .3rem; }
 .next-body { color: var(--muted); max-width: 60ch; margin-bottom: .6rem; }
 
-/* expanders: flat list rows by default, boxed for review items, dashed for candidates */
+/* expanders: flat list rows by default, dashed for candidates */
 [data-testid="stExpander"], [data-testid="stExpander"] details { border-radius: 0; }
 [data-testid="stExpander"] { border: 0; border-bottom: 1px solid var(--rule); background: transparent; }
 [data-testid="stExpander"] details { border: 0; background: transparent; }
 [data-testid="stExpander"] summary { padding: .85rem .2rem; }
-[data-testid="stExpander"]:has(.mk-review) { border: 1px solid var(--rule); border-radius: 10px; background: #fff; margin-bottom: .8rem; }
-[data-testid="stExpander"]:has(.mk-review) summary { padding: .95rem 1.1rem; }
 [data-testid="stExpander"]:has(.mk-candidate) { border: 1px dashed var(--blue); border-radius: 10px; background: #fff; margin: .5rem 0; }
 [data-testid="stExpander"]:has(.mk-candidate) summary { padding: .85rem 1.1rem; }
 [data-testid="stForm"] { border: 0; padding: 0; }
@@ -67,6 +69,7 @@ h1, h2, h3, .display, [data-testid="stMetricValue"] {
 .quote mark { background: linear-gradient(transparent 36%, var(--mark) 36%, var(--mark) 90%, transparent 90%);
   color: inherit; padding: 0 .08em; }
 .quote .miss { text-decoration: underline wavy var(--red); text-underline-offset: 4px; }
+.quote:last-child { margin-bottom: .8rem; }
 .qnote { margin: 0 0 1rem 1.75rem; font-size: .82rem; color: var(--muted); }
 .qnote.bad { color: var(--red); }
 
@@ -75,6 +78,35 @@ h1, h2, h3, .display, [data-testid="stMetricValue"] {
   border-radius: 6px; font-size: .88rem; background: #fff; }
 .kw-new { background: #FFF1A8; border-color: #EBD25F; }
 .muted { color: var(--muted); font-size: .9rem; }
+
+/* windows and cards: white bordered blocks (the first selector is for newer Streamlit, the second for older) */
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .mk-window),
+[data-testid="stVerticalBlockBorderWrapper"]:has(.mk-window) {
+  background: #fff; border: 1px solid var(--rule); border-radius: 10px; padding: 1.1rem 1.25rem 1.2rem; }
+[data-testid="stElementContainer"]:has(> [data-testid="stMarkdown"] .mk-window) { display: none; }
+[data-testid="stColumn"]:has(.mk-sticky) { position: sticky; top: 4.2rem; align-self: flex-start; }
+.paper-title { font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700; font-size: 1.25rem; line-height: 1.25; letter-spacing: -0.01em; margin: 0 0 .25rem; }
+.paper-abstract { font-family: "Source Serif 4", Georgia, "Times New Roman", serif; font-size: 1.04rem;
+  line-height: 1.7; margin: .6rem 0 .4rem; }
+.paper-abstract mark { background: linear-gradient(transparent 36%, var(--mark) 36%, var(--mark) 90%, transparent 90%);
+  color: inherit; padding: 0 .08em; }
+.card-label { font-weight: 600; margin-bottom: .1rem; }
+.card-number { font-family: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700; font-size: 2.6rem; line-height: 1.1; letter-spacing: -0.02em; }
+.card-caption { color: var(--muted); font-size: .88rem; margin: .1rem 0 .7rem; min-height: 2.4em; }
+.dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; background: var(--red);
+  margin-left: .5rem; vertical-align: 1px; }
+
+/* accept / reject choice for each keyword: two small pills */
+[class*="st-key-dec-"] [role="radiogroup"] { gap: .35rem; justify-content: flex-end; flex-wrap: nowrap; }
+[class*="st-key-dec-"] [data-testid="stRadioOption"] > div > div:first-child,
+[class*="st-key-dec-"] label[data-baseweb="radio"] > div:first-child { display: none; }
+[class*="st-key-dec-"] [role="radiogroup"] label { border: 1px solid var(--rule); border-radius: 6px;
+  padding: .1rem .75rem; background: #fff; margin: 0; }
+[class*="st-key-dec-"] [role="radiogroup"] > div:nth-child(1) label:has(input:checked) { border-color: var(--blue); background: #EEF1FF; }
+[class*="st-key-dec-"] [role="radiogroup"] > div:nth-child(2) label:has(input:checked) { border-color: var(--red); background: #FBEDEB; }
+[class*="st-key-dec-"] [role="radiogroup"] label:has(input:checked) p { font-weight: 700; }
 
 /* key at the bottom of the taxonomy page */
 .key { margin-top: 2.4rem; }
@@ -99,14 +131,35 @@ def db_ready():
     """True when demo.db exists and has been seeded. An empty file does not count."""
     if not db.db_path().exists():
         return False
-    return db.row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sources'") is not None
+    try:
+        return db.row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sources'") is not None
+    except sqlite3.Error:
+        return False  # not a database, so seed again and report the real error if that fails too
 
 
-if not db_ready():
-    db.reset_and_seed(os.environ.get("FAKE_SITE_URL", "http://localhost:8001"))
+DB_HELP = ("Close anything else that is using the demo (another Streamlit window, reset_demo.py), then press "
+           "Start over. If it keeps failing, stop Streamlit, delete pipeline/demo.db and start it again.")
+
+
+def problem(e):
+    """A readable message for an error in an action. Validation errors are already readable."""
+    if isinstance(e, ValueError):
+        return str(e)
+    if isinstance(e, (sqlite3.Error, OSError)):
+        return f"The database could not be used ({e.__class__.__name__}: {e}). {DB_HELP}"
+    return f"Something went wrong ({e.__class__.__name__}: {e})."
+
+
+try:
+    if not db_ready():
+        db.reset_and_seed(os.environ.get("FAKE_SITE_URL", "http://localhost:8001"))
+    db.init_db()  # adds columns that an older demo.db is missing
+except (sqlite3.Error, OSError) as e:
+    st.error(problem(e))
+    st.stop()
 SITE = orchestrator.site_url()
 START_SITE = "uvicorn fake_site.main:app --port 8001"
-PAGES = ["Overview", "Review", "Taxonomy", "Papers", "History"]
+PAGES = ["Home", "New papers", "Waiting for review", "Saved for later", "Rejected papers", "All papers", "Taxonomy", "History"]
 
 st.markdown(CSS, unsafe_allow_html=True)
 
@@ -154,6 +207,17 @@ def go_to(page):
     st.session_state["page"] = page
 
 
+def window_marker(extra=""):
+    """An empty element that CSS uses to style the bordered container it sits in."""
+    st.markdown(f'<span class="mk-window {extra}"></span>', unsafe_allow_html=True)
+
+
+def show_flash():
+    if "flash" in st.session_state:
+        msg, kind = st.session_state.pop("flash")
+        getattr(st, kind)(msg)
+
+
 # ---------- actions (each ends with a rerun so the page shows the new state) ----------
 
 def release_batch():
@@ -167,38 +231,85 @@ def fetch_and_analyse():
     try:
         with st.spinner("Fetching and analysing. A local model can take a minute per paper."):
             s = orchestrator.run_pipeline()
-        text = (f"Collected {len(s['included'])}, skipped {len(s['excluded'])}, "
-                f"analysed {len(s['interpreted'])} for you to review.")
+        n = len(s["included"])
+        text = f"{n} new paper{'s' if n != 1 else ''}, {len(s['excluded'])} saved for later."
         if s["rescreened"]:
-            text += f" {len(s['rescreened'])} skipped earlier now match the new keywords."
+            text += f" {len(s['rescreened'])} saved earlier now match the new keywords."
         flash(text)
     except requests.RequestException as e:
         flash(f"Could not reach a service ({e.__class__.__name__}). Check that the publisher is running "
               "and, if you use a local model, that Ollama is running.", "error")
+    except Exception as e:  # shown on the page so a demo does not end on a traceback
+        flash(problem(e), "error")
     st.rerun()
 
 
 def start_over():
-    db.reset_and_seed(SITE)
+    try:
+        db.reset_and_seed(SITE)
+    except (sqlite3.Error, OSError) as e:
+        flash(problem(e), "error")
+        st.rerun()
     if site_post("/admin/reset"):
         flash("Started over. The database is reseeded and the publisher is back at batch 1.")
-    st.session_state["goto"] = "Overview"
+    st.session_state["goto"] = "Home"
     st.rerun()
+
+
+def send_all_new():
+    moved = review.send_to_review([it["id"] for it in new_items], reviewer)
+    flash(f"Sent {len(moved)} paper{'s' if len(moved) != 1 else ''} to review.")
+    st.session_state["goto"] = "Waiting for review"
+    st.rerun()
+
+
+def send_one_new(item_id):
+    moved = review.send_to_review([item_id], reviewer)
+    flash(f"Sent {moved[0]} to review." if moved else "That paper was already sent.",
+          "success" if moved else "info")
+    st.rerun()
+
+
+def save_one(item_id):
+    paper_id = review.save_for_later(item_id, reviewer)
+    flash(f"Saved {paper_id} for later." if paper_id else "That paper is no longer open.",
+          "success" if paper_id else "info")
+    st.rerun()
+
+
+def restore_one(item_id):
+    paper_id = review.back_to_review(item_id, reviewer)
+    flash(f"{paper_id} is back in the review queue." if paper_id else "That paper is no longer saved.",
+          "success" if paper_id else "info")
+    st.rerun()
+
+
+def move_in_queue(delta):
+    st.session_state["rv_pos"] = st.session_state.get("rv_pos", 0) + delta
 
 
 # ---------- data shared by the pages ----------
 
 site = site_get("/admin/status")
-papers = db.rows("SELECT * FROM papers ORDER BY added_at")
-skipped = db.rows("SELECT * FROM exclusions WHERE active = 1 ORDER BY id")
-pending = review.pending()
-statuses = [r["status"] for r in db.rows("SELECT status FROM review_items")]
-version = db.get_setting("taxonomy_version", 1)
+try:
+    papers = db.rows("SELECT * FROM papers ORDER BY added_at")
+    skipped = db.rows("SELECT * FROM exclusions WHERE active = 1 ORDER BY id")
+    new_items = review.new_items()
+    waiting_items = review.waiting()
+    saved_items = review.saved()
+    rejected_items = review.rejected()
+    version = db.get_setting("taxonomy_version", 1)
+except sqlite3.Error as e:  # missing or damaged tables: offer the reset instead of a traceback
+    show_flash()
+    st.error(problem(e))
+    if st.button("Start over", key="db-reset", type="primary"):
+        start_over()
+    st.stop()
 no_match = [e for e in skipped if e["reason"] == "no_match"]
-waiting = (site["released"] - len(papers) - len(skipped)) if site else 0
+unfetched = (site["released"] - len(papers) - len(skipped)) if site else 0
 
 if "page" not in st.session_state:
-    st.session_state["page"] = "Overview"
+    st.session_state["page"] = "Home"
 if "goto" in st.session_state:  # a page change asked for by an action, applied before the page selector is drawn
     st.session_state["page"] = st.session_state.pop("goto")
 
@@ -219,28 +330,32 @@ with st.sidebar:
         st.caption("Start over wipes the database and rewinds the publisher to batch 1.")
     with st.expander("About this demo"):
         st.write("Agents collect new papers and suggest changes to a taxonomy of addictive design. "
-                 "You check the evidence and approve or reject, and nothing changes without your approval.")
+                 "You check the evidence for each keyword, and nothing changes without your approval.")
         st.caption("All data is synthetic. This tool does not decide what is lawful.")
 
 # ---------- header and navigation ----------
 
-st.markdown('<div class="app-title">Addictive design taxonomy</div>', unsafe_allow_html=True)
+st.markdown('<div class="app-title">FairDigit Research Hub</div>', unsafe_allow_html=True)
 publisher = f"batch {site['batch']} of {site['max_batch']}" if site else "not running"
+# Counts on the tabs are added with CSS. Putting them in the radio labels changes the widget's
+# identity on every decision, and the browser then forgets which tab is selected.
+PILL = ('.st-key-page [data-testid="stRadioGroup"] > div:nth-child({i}) p::after {{ content: "{n}"; display: inline-block; '
+        'min-width: 1.2rem; padding: 0 .4rem; margin-left: .45rem; border-radius: 999px; font-size: .72rem; '
+        'font-weight: 700; line-height: 1.2rem; text-align: center; color: {fg}; background: {bg}; }}')
+count_css = ""
+if new_items:
+    count_css += PILL.format(i=PAGES.index("New papers") + 1, n=len(new_items), fg="#fff", bg="#C0392B")
+if waiting_items:
+    count_css += PILL.format(i=PAGES.index("Waiting for review") + 1, n=len(waiting_items), fg="#151B2B", bg="#D9DEE7")
+count_css = f"<style>{count_css}</style>" if count_css else ""
 st.markdown(f'<div class="app-status">Taxonomy version {version}. Publisher {h(publisher)}. '
-            f'AI mode: {h(llm.mode())}.</div>', unsafe_allow_html=True)
+            f'AI mode: {h(llm.mode())}.</div>{count_css}', unsafe_allow_html=True)
 
+page = st.radio("Page", PAGES, horizontal=True, key="page", label_visibility="collapsed")
 
-def nav_label(p):
-    return f"Review ({len(pending)})" if p == "Review" and pending else p
+show_flash()
 
-
-page = st.radio("Page", PAGES, horizontal=True, key="page", format_func=nav_label, label_visibility="collapsed")
-
-if "flash" in st.session_state:
-    msg, kind = st.session_state.pop("flash")
-    getattr(st, kind)(msg)
-
-# ---------- Overview ----------
+# ---------- Home ----------
 
 
 def next_step():
@@ -250,34 +365,40 @@ def next_step():
     if site is None:
         title, body = "The publisher is not running", "Start it in a second terminal, then reload this page."
         code = START_SITE
-    elif waiting < 0:
+    elif unfetched < 0:
         title = "The publisher and the database are out of sync"
         body = ("The publisher has fewer papers than we already collected, which usually means it was "
                 "restarted. Start over to sync them.")
         actions = [("Start over", "hero-reset", True, "run", start_over)]
-    elif waiting > 0:
+    elif unfetched > 0:
         title = "New papers are waiting on the publisher"
         body = "Fetch them to screen out the unusable ones and get taxonomy suggestions."
         actions = [("Fetch and analyse papers", "hero-fetch", True, "run", fetch_and_analyse)]
-    elif pending:
-        n = len(pending)
+    elif waiting_items:
+        n = len(waiting_items)
         title = f"{n} paper{'s' if n != 1 else ''} to review"
-        body = "Check the evidence behind each suggestion, then approve or reject."
-        actions = [("Start reviewing", "hero-review", True, "go", "Review")]
+        body = "Go through them one at a time and check the evidence behind each keyword."
+        actions = [("Start reviewing", "hero-review", True, "go", "Waiting for review")]
+    elif new_items:
+        n = len(new_items)
+        title = f"{n} new paper{'s' if n != 1 else ''}"
+        body = "Fetched and screened. Look them over, then send them to the review queue."
+        actions = [("Send all to review", "hero-send", True, "run", send_all_new),
+                   ("See new papers", "hero-new", False, "go", "New papers")]
     else:
         title = "Nothing to review right now"
         can_release = site["batch"] < site["max_batch"]
         body = ("Approved keywords widen the search. Fetch again to re-check the "
-                f"{len(no_match)} paper{'s' if len(no_match) != 1 else ''} skipped for no match."
+                f"{len(no_match)} paper{'s' if len(no_match) != 1 else ''} saved for later for no match."
                 if no_match else "")
         if can_release:
             actions.append(("Release next batch", "hero-release", True, "run", release_batch))
         if no_match:
-            actions.append(("Re-check skipped papers", "hero-recheck", not can_release, "run", fetch_and_analyse))
+            actions.append(("Re-check saved papers", "hero-recheck", not can_release, "run", fetch_and_analyse))
         actions.append(("View taxonomy", "hero-tax", not actions, "go", "Taxonomy"))
         if not can_release:
             actions.append(("Start over", "hero-reset", False, "run", start_over))
-            body = (body + " " if body else "") + ("All batches are collected and reviewed. Start over wipes "
+            body = (body + " " if body else "") + ("All batches are collected and nothing is waiting for review. Start over wipes "
                                                     "the database and rewinds the publisher to batch 1, so you "
                                                     "can run the demo again.")
 
@@ -295,14 +416,27 @@ def next_step():
                 target()
 
 
-if page == "Overview":
+def category_card(col, title, count, caption, target, key, notify=False):
+    with col, st.container(border=True):
+        dot = '<span class="dot" title="New papers are waiting"></span>' if notify and count else ""
+        window_marker()
+        st.markdown(f'<div class="card-label">{h(title)}{dot}</div>'
+                    f'<div class="card-number">{count}</div><div class="card-caption">{h(caption)}</div>',
+                    unsafe_allow_html=True)
+        st.button("Open", key=key, on_click=go_to, args=(target,))
+
+
+if page == "Home":
     next_step()
     st.write("")
-    m = st.columns(4)
-    m[0].metric("Collected", len(papers))
-    m[1].metric("Skipped", len(skipped))
-    m[2].metric("Waiting for review", len(pending))
-    m[3].metric("Approved", statuses.count("approved"))
+    cards = st.columns(3)
+    category_card(cards[0], "New papers", len(new_items), "Fetched and waiting for you to look at.",
+                  "New papers", "card-new", notify=True)
+    category_card(cards[1], "Waiting for review", len(waiting_items), "In your review queue.",
+                  "Waiting for review", "card-waiting")
+    category_card(cards[2], "Saved for later", len(skipped) + len(saved_items),
+                  "Set aside by you or left out by screening.",
+                  "Saved for later", "card-saved")
 
     changes = db.rows("SELECT paper_id, detail FROM events WHERE agent = 'updater' AND action = 'taxonomy change' "
                       "ORDER BY id DESC LIMIT 8")
@@ -315,103 +449,250 @@ if page == "Overview":
         st.markdown(
             "1. The publisher releases papers in batches, like a journal database would.\n"
             "2. The collector screens each paper (duplicates, retractions, language, publisher opt-outs) "
-            "and a model suggests a category, keywords and a supporting quote.\n"
-            "3. You check each quote against the abstract and approve or reject.\n"
-            "4. Approved keywords go into the taxonomy and widen the next search.")
+            "and a model suggests a category, keywords and a supporting quote. Papers that pass land in "
+            "New papers, and the rest are saved for later with the reason.\n"
+            "3. You send new papers to the review queue, then go through them one at a time. For each "
+            "keyword you check the quote, accept or reject it, and choose its category.\n"
+            "4. Accepted keywords go into the taxonomy and widen the next search.")
 
-# ---------- Review ----------
+# ---------- New papers ----------
+
+
+def suggestion(it):
+    interp = it["interpretation"]
+    if interp["category"] == "NEW":
+        return f"New category: {interp['new_category_name']}"
+    return names.get(interp["category"], interp["category"])
+
+
+def meta_line(it):
+    authors = ", ".join(it["authors"]) if isinstance(it.get("authors"), list) else (it.get("authors") or "")
+    parts = [it["paper_id"]]
+    if authors:
+        parts.append(authors)
+    if it.get("published"):
+        parts.append(f"published {it['published']}")
+    parts.append(f"DOI {it['doi'] or 'none'}")
+    return ", ".join(parts)
+
 
 cats = db.rows("SELECT id, name FROM categories ORDER BY name")
 names = {c["id"]: c["name"] for c in cats}
 
+if page == "New papers":
+    if not new_items:
+        st.markdown("**No new papers.** Fetch papers from Home when the publisher releases a batch.")
+    else:
+        top = st.columns([4, 2])
+        top[0].markdown(f"<span class='muted'>{len(new_items)} new. Look them over, then send them to the "
+                        "review queue.</span>", unsafe_allow_html=True)
+        if top[1].button("Send all to review", key="send-all", type="primary"):
+            send_all_new()
+        for it in new_items:
+            n_kw = len(it["interpretation"]["keywords"])
+            with st.container(border=True):
+                window_marker()
+                st.markdown(f'<div class="paper-title">{h(it["title"])}</div>', unsafe_allow_html=True)
+                st.caption(meta_line(it))
+                st.markdown(f"<span class='muted'>The AI suggests {h(suggestion(it))} and proposes "
+                            f"{n_kw} keyword{'s' if n_kw != 1 else ''}.</span>", unsafe_allow_html=True)
+                with st.expander("Abstract"):
+                    st.caption("Untrusted text from the publisher.")
+                    st.text(it["abstract"])
+                if st.button("Send to review", key=f"send-{it['id']}"):
+                    send_one_new(it["id"])
 
-def review_item(it, expanded):
+# ---------- Waiting for review ----------
+
+
+def safe_url(url):
+    return url if str(url or "").startswith(("http://", "https://")) else ""
+
+
+def highlighted(text, quotes):
+    """The abstract as HTML, with each quote that appears in it word for word marked. The text is escaped."""
+    text = " ".join((text or "").split())
+    spans = []
+    for q in quotes:
+        q = " ".join((q or "").split())
+        at = text.find(q) if q else -1
+        if at >= 0:
+            spans.append((at, at + len(q)))
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    out, pos = [], 0
+    for a, b in merged:
+        out.append(h(text[pos:a]) + "<mark>" + h(text[a:b]) + "</mark>")
+        pos = b
+    out.append(h(text[pos:]))
+    return "".join(out)
+
+
+def pick_main(placed, proposed):
+    """The category used for the paper as a whole: the AI's pick if a keyword went there, else the most common."""
+    if not placed or proposed in placed.values():
+        return proposed
+    return max(set(placed.values()), key=list(placed.values()).count)
+
+
+def review_window(it):
+    """Left window: everything about the AI's suggestion, with a decision for each keyword."""
     interp = it["interpretation"]
     proposed = interp["category"]
-    label = (f"New category: {interp['new_category_name']}" if proposed == "NEW" else names.get(proposed, proposed))
-    title = f"{md_escape(it['title'])}  :gray[suggests {md_escape(label)}, confidence {interp['confidence']:.2f}]"
-    with st.expander(title, expanded=expanded):
-        st.markdown('<span class="mk-review"></span>', unsafe_allow_html=True)
-        st.caption(f"{it['paper_id']}, DOI {it['doi'] or 'none'}, [open on publisher]({it['url']})")
-        st.markdown(f"<span class='muted'>Rule that may be relevant: {h(interp['provision'])}</span>",
-                    unsafe_allow_html=True)
+    label = suggestion(it)
+    with st.container(border=True):
+        window_marker()
+        st.markdown(f'<div class="paper-title">{h(it["title"])}</div>', unsafe_allow_html=True)
+        st.markdown(f"<span class='muted'>The AI suggests {h(label)}, confidence {interp['confidence']:.2f}. "
+                    f"Rule that may be relevant: {h(interp['provision'])}.</span>", unsafe_allow_html=True)
         for w in it["warnings"]:
             (st.error if w["level"] == "error" else st.warning)(w["message"])
 
+        options = (["NEW"] if proposed == "NEW" else []) + [c["id"] for c in cats]
+        index = options.index(proposed) if proposed in options else 0
+
+        def option_name(x):
+            return label if x == "NEW" else names[x]
+
         with st.form(f"review-{it['id']}"):
-            t_evidence, t_summary, t_abstract = st.tabs(["Evidence", "AI summary", "Abstract"])
-            ticks = {}
+            t_evidence, t_summary = st.tabs(["Evidence", "AI summary"])
+            decisions, placed = {}, {}
             with t_evidence:
-                st.caption("Quotes the AI says support each keyword. Tick the keywords to add.")
+                st.caption("For each keyword, check the quote, accept or reject it, and choose its category.")
                 for i, kw in enumerate(interp["keywords"]):
-                    ticks[kw["term"]] = st.checkbox(f"**{md_escape(kw['term'])}**", value=kw["quote_ok"],
-                                                    key=f"kw-{it['id']}-{i}")
+                    name_col, choice_col = st.columns([2, 3])
+                    name_col.markdown(f"**{md_escape(kw['term'])}**")
+                    decisions[kw["term"]] = choice_col.radio(
+                        "Decision", ["Accept", "Reject"], index=0 if kw["quote_ok"] else 1, horizontal=True,
+                        key=f"dec-{it['id']}-{i}", label_visibility="collapsed")
                     quote = h(kw["quote"]) or "(no quote)"
                     if kw["quote_ok"]:
                         shown = f"<mark>{quote}</mark>"
-                        note_html = '<div class="qnote">Found word for word in the abstract</div>'
+                        note_html = ""
                     else:
                         shown = f'<span class="miss">{quote}</span>'
                         note_html = ('<div class="qnote bad">Not found in the abstract. '
-                                     'Check it before approving.</div>')
+                                     'Check it before accepting.</div>')
                     st.markdown(f'<div class="quote">{shown}</div>{note_html}', unsafe_allow_html=True)
+                    placed[kw["term"]] = st.selectbox("Category for this keyword", options, index=index,
+                                                      key=f"cat-{it['id']}-{i}", format_func=option_name)
+                    st.write("")
                 if not interp["keywords"]:
                     st.write("No keywords proposed.")
             with t_summary:
-                st.caption("Written by a model, so check it against the abstract.")
+                st.caption("This model can make mistakes, use summary with caution")
                 st.write(md_escape(interp["summary"]) or "(no summary)")
-            with t_abstract:
-                st.caption("Untrusted text from the publisher.")
-                st.text(it["abstract"])
 
-            options = (["NEW"] if proposed == "NEW" else []) + [c["id"] for c in cats]
-            index = options.index(proposed) if proposed in options else 0
-            left, right = st.columns(2)
-            category = left.selectbox("Put it under", options, index=index, key=f"cat-{it['id']}",
-                                      format_func=lambda x: label if x == "NEW" else names[x])
-            note = right.text_input("Note (optional)", key=f"note-{it['id']}")
+            note = st.text_input("Note (optional)", key=f"note-{it['id']}")
             new_name = new_def = ""
             if proposed == "NEW":
-                new_name = left.text_input("Name for the new category", interp["new_category_name"],
-                                           key=f"name-{it['id']}")
-                new_def = right.text_input("Definition for the new category", interp["new_category_definition"],
-                                           key=f"def-{it['id']}")
-            b1, b2, _ = st.columns([1, 1, 4])
+                st.caption("A new category is only created if you put a keyword under it.")
+                new_name = st.text_input("Name for the new category", interp["new_category_name"],
+                                         key=f"name-{it['id']}")
+                new_def = st.text_input("Definition for the new category", interp["new_category_definition"],
+                                        key=f"def-{it['id']}")
+            b1, b2, b3 = st.columns([1, 1, 1.6])
             approve = b1.form_submit_button("Approve", type="primary")
             reject = b2.form_submit_button("Reject")
+            save = b3.form_submit_button("Save for later")
+            st.caption("Approve to add the accepted keywords to the taxonomy, reject to discard paper")
+            if save:
+                save_one(it["id"])
             if approve or reject:
-                chosen = [t for t, on in ticks.items() if on]
+                accepted = [t for t, d in decisions.items() if d == "Accept"]
+                where = {t: placed[t] for t in accepted}
                 try:
-                    review.decide(it["id"], bool(approve), chosen, category, reviewer, note, new_name, new_def)
+                    if approve and not accepted:
+                        raise ValueError("Accept at least one keyword, or reject the paper.")
+                    review.decide(it["id"], bool(approve), accepted if approve else [],
+                                  pick_main(where, proposed), reviewer, note, new_name, new_def,
+                                  keyword_categories=where)
                     if approve:
                         changes = updater.apply(it["id"])
                         flash(f"Approved {it['paper_id']}. Taxonomy changes: " + ("; ".join(changes) or "none"))
                     else:
                         flash(f"Rejected {it['paper_id']}. The taxonomy did not change.", "info")
-                except ValueError as e:
-                    flash(str(e), "error")
+                except (ValueError, sqlite3.Error, OSError) as e:
+                    flash(problem(e), "error")
                 st.rerun()
 
 
-if page == "Review":
-    if not pending:
-        st.markdown("**Nothing to review.** New papers appear here after you fetch them on the Overview page. "
-                    "To run the demo again, use Start over there.")
+def paper_card(it):
+    """Right card: the paper itself, to read beside the evidence."""
+    interp = it["interpretation"]
+    quotes = [k["quote"] for k in interp["keywords"] if k["quote_ok"]]
+    with st.container(border=True):
+        window_marker("mk-sticky")
+        t_abstract, t_page = st.tabs(["Abstract", "Publisher page"])
+        with t_abstract:
+            st.markdown(f'<div class="paper-title">{h(it["title"])}</div>', unsafe_allow_html=True)
+            st.caption(meta_line(it))
+            st.markdown(f'<div class="paper-abstract">{highlighted(it["abstract"], quotes)}</div>',
+                        unsafe_allow_html=True)
+        with t_page:
+            url = safe_url(it["url"])
+            # the publisher marks these quotes in the abstract (the demo publisher does; others ignore it)
+            shown_url = url + ("&" if "?" in url else "?") + urlencode([("highlight", q) for q in quotes[:10]]) \
+                if url and quotes else url
+            if site is None:
+                st.info("The publisher is not running, so its page cannot be shown here.")
+            elif url.startswith(SITE + "/"):
+                st.iframe(shown_url, height=560)
+            elif url:
+                st.markdown(f"[Open the paper on the publisher's site]({shown_url})")
+            else:
+                st.write("No link for this paper.")
+            if url:
+                st.caption(f"[Open in a new tab]({shown_url})")
+
+
+if page == "Waiting for review":
+    if not waiting_items:
+        st.markdown("**Nothing waiting for review.**")
+        if new_items:
+            n = len(new_items)
+            st.markdown(f"<span class='muted'>{n} new paper{'s' if n != 1 else ''} to look at first.</span>",
+                        unsafe_allow_html=True)
+            st.button("See new papers", key="empty-new", on_click=go_to, args=("New papers",))
+        else:
+            st.markdown("<span class='muted'>Papers show up here after you send them from New papers. "
+                        "To run the demo again, use Start over on Home.</span>", unsafe_allow_html=True)
     else:
-        st.markdown(f"<span class='muted'>{len(pending)} waiting. Open a paper to see the evidence.</span>",
-                    unsafe_allow_html=True)
-        for i, it in enumerate(pending):
-            review_item(it, expanded=i == 0)
+        total = len(waiting_items)
+        pos = min(max(st.session_state.get("rv_pos", 0), 0), total - 1)
+        st.session_state["rv_pos"] = pos
+        it = waiting_items[pos]
+        bar = st.columns([3, 1.6, 1.3, 3])
+        bar[0].markdown(f"<span class='muted'>Paper {pos + 1} of {total} in your queue.</span>",
+                        unsafe_allow_html=True)
+        bar[1].button("Previous", key="rv-prev", on_click=move_in_queue, args=(-1,), disabled=pos == 0)
+        bar[2].button("Next", key="rv-next", on_click=move_in_queue, args=(1,), disabled=pos == total - 1)
+        left, right = st.columns([11, 9], gap="large")
+        with left:
+            review_window(it)
+        with right:
+            paper_card(it)
 
     done = review.decided()
     if done:
         st.write("")
+
+        def placed_text(d):
+            dec = d["decision"]
+            where = dec.get("keyword_categories") or {t: dec["category"] for t in dec["keywords"]}
+            return ", ".join(f"{t} ({dec['new_category_name'] if c == 'NEW' else names.get(c, c)})"
+                             for t, c in where.items())
+
         with st.expander(f"Already reviewed ({len(done)})"):
             st.dataframe([{"Paper": d["paper_id"], "Title": d["title"], "Decision": d["status"],
-                           "Reviewer": d["reviewer"], "Keywords added": ", ".join(d["decision"]["keywords"]),
-                           "Keywords dropped": ", ".join(d["decision"]["dropped_keywords"]),
-                           "Category": d["decision"]["category"], "Note": d["decision"]["note"],
-                           "Time": d["decided_at"]} for d in done], hide_index=True)
+                           "Reviewer": d["reviewer"], "Keywords accepted (category)": placed_text(d),
+                           "Keywords rejected": ", ".join(d["decision"]["dropped_keywords"]),
+                           "Note": d["decision"]["note"], "Time": d["decided_at"]} for d in done],
+                         hide_index=True)
 
 # ---------- Taxonomy ----------
 
@@ -575,8 +856,8 @@ if page == "Taxonomy":
                     try:
                         v = updater.promote(c["id"], reviewer)
                         flash(f"{c['name']} is now canonical. Taxonomy version {v}.")
-                    except ValueError as e:
-                        flash(str(e), "error")
+                    except (ValueError, sqlite3.Error, OSError) as e:
+                        flash(problem(e), "error")
                     st.rerun()
 
     tl = terms.search_terms()
@@ -592,46 +873,96 @@ if page == "Taxonomy":
 
     st.markdown(KEY_HTML, unsafe_allow_html=True)
 
-# ---------- Papers ----------
+# ---------- Saved for later ----------
 
-if page == "Papers":
-    tab_in, tab_out = st.tabs(["Collected", "Skipped"])
-    with tab_in:
-        st.markdown(f"<span class='muted'>{len(papers)} collected. Only metadata and the abstract are stored, "
-                    "never the full text.</span>", unsafe_allow_html=True)
-        f = st.text_input("Filter", placeholder="Filter by title or keyword", label_visibility="collapsed",
-                          key="paper_q").strip().lower()
-        if not papers:
-            st.write("Nothing collected yet. Fetch papers from the Overview page.")
-        for p in papers:
-            matched = p["matched_terms"] or []
-            if f and f not in p["title"].lower() and not any(f in t.lower() for t in matched):
-                continue
-            with st.expander(f"{md_escape(p['title'])}  :gray[{p['id']}]"):
-                authors = ", ".join(p["authors"]) if isinstance(p["authors"], list) else (p["authors"] or "")
-                st.caption(f"{authors}, published {p['published']}, DOI {p['doi'] or 'none'}, "
-                           f"[open on publisher]({p['url']})")
-                if matched:
-                    st.markdown(keyword_chips((t, False) for t in matched), unsafe_allow_html=True)
-                    st.caption("Search terms found in this paper")
-                st.text(p["abstract"])
-        rechecked = db.rows("SELECT paper_ref FROM exclusions WHERE active = 0")
-        if rechecked:
-            st.caption("Skipped at first, then collected after new keywords were approved: "
-                       + ", ".join(e["paper_ref"] for e in rechecked))
-    with tab_out:
-        optout = [e["paper_ref"] for e in skipped if e["reason"] == "tdm_opt_out"]
-        if optout:
-            st.warning("The publisher has opted out of text and data mining for " + ", ".join(optout)
-                       + ". We respected that and stored nothing from those papers.")
-        if not skipped:
-            st.write("Nothing skipped yet.")
-        for reason in sorted({e["reason"] for e in skipped},
-                             key=lambda r: -sum(e["reason"] == r for e in skipped)):
-            group = [e for e in skipped if e["reason"] == reason]
-            with st.expander(f"{REASONS[reason]}  :gray[{len(group)}]"):
-                st.dataframe([{"Paper": e["paper_ref"], "Title": e["title"], "Detail": e["detail"]}
-                              for e in group], hide_index=True)
+if page == "Saved for later":
+    st.markdown(f"<span class='muted'>{len(saved_items) + len(skipped)} saved for later: {len(saved_items)} you "
+                f"set aside and {len(skipped)} left out by screening, each with its reason. Approved keywords "
+                "widen the search, and a re-check can bring some of the screened ones back.</span>",
+                unsafe_allow_html=True)
+    if saved_items:
+        st.markdown("**Set aside by you**")
+        for it in saved_items:
+            with st.container(border=True):
+                window_marker()
+                st.markdown(f'<div class="paper-title">{h(it["title"])}</div>', unsafe_allow_html=True)
+                st.caption(meta_line(it))
+                st.markdown(f"<span class='muted'>The AI suggests {h(suggestion(it))}.</span>",
+                            unsafe_allow_html=True)
+                with st.expander("Abstract"):
+                    st.caption("Untrusted text from the publisher.")
+                    st.text(it["abstract"])
+                if st.button("Move back to review", key=f"back-{it['id']}"):
+                    restore_one(it["id"])
+        st.write("")
+    if skipped:
+        st.markdown("**Left out by screening**")
+    optout = [e["paper_ref"] for e in skipped if e["reason"] == "tdm_opt_out"]
+    if optout:
+        st.warning("The publisher has opted out of text and data mining for " + ", ".join(optout)
+                   + ". We respected that and stored nothing from those papers.")
+    if not skipped and not saved_items:
+        st.write("Nothing saved for later yet.")
+    for reason in sorted({e["reason"] for e in skipped},
+                         key=lambda r: -sum(e["reason"] == r for e in skipped)):
+        group = [e for e in skipped if e["reason"] == reason]
+        with st.expander(f"{REASONS[reason]}  :gray[{len(group)}]"):
+            st.dataframe([{"Paper": e["paper_ref"], "Title": e["title"], "Detail": e["detail"]}
+                          for e in group], hide_index=True)
+
+# ---------- Rejected papers ----------
+
+if page == "Rejected papers":
+    if not rejected_items:
+        st.markdown("**No rejected papers.**")
+        st.markdown("<span class='muted'>Papers you reject in Waiting for review show up here.</span>",
+                    unsafe_allow_html=True)
+    else:
+        st.markdown(f"<span class='muted'>{len(rejected_items)} rejected. None of their keywords went into "
+                    "the taxonomy.</span>", unsafe_allow_html=True)
+        for it in rejected_items:
+            note = (it["decision"] or {}).get("note", "")
+            with st.container(border=True):
+                window_marker()
+                st.markdown(f'<div class="paper-title">{h(it["title"])}</div>', unsafe_allow_html=True)
+                st.caption(meta_line(it))
+                st.markdown(f"<span class='muted'>Rejected by {h(it['reviewer'])} on {h(it['decided_at'])}. "
+                            f"The AI had suggested {h(suggestion(it))}.</span>", unsafe_allow_html=True)
+                if note:
+                    st.markdown(f"<span class='muted'>Note: {h(note)}</span>", unsafe_allow_html=True)
+                with st.expander("Abstract"):
+                    st.caption("Untrusted text from the publisher.")
+                    st.text(it["abstract"])
+
+# ---------- All papers ----------
+
+if page == "All papers":
+    where_is = {}
+    for r in db.rows("SELECT paper_id, status, stage FROM review_items"):
+        where_is[r["paper_id"]] = (r["status"] if r["status"] != "pending"
+                                   else {"new": "new", "saved": "saved for later"}.get(r["stage"], "waiting for review"))
+    st.markdown(f"<span class='muted'>{len(papers)} collected. Only metadata and the abstract are stored, "
+                "never the full text.</span>", unsafe_allow_html=True)
+    f = st.text_input("Filter", placeholder="Filter by title or keyword", label_visibility="collapsed",
+                      key="paper_q").strip().lower()
+    if not papers:
+        st.write("Nothing collected yet. Fetch papers from Home.")
+    for p in papers:
+        matched = p["matched_terms"] or []
+        if f and f not in p["title"].lower() and not any(f in t.lower() for t in matched):
+            continue
+        with st.expander(f"{md_escape(p['title'])}  :gray[{p['id']}, {where_is.get(p['id'], 'collected')}]"):
+            authors = ", ".join(p["authors"]) if isinstance(p["authors"], list) else (p["authors"] or "")
+            st.caption(f"{authors}, published {p['published']}, DOI {p['doi'] or 'none'}, "
+                       f"[open on publisher]({safe_url(p['url'])})")
+            if matched:
+                st.markdown(keyword_chips((t, False) for t in matched), unsafe_allow_html=True)
+                st.caption("Search terms found in this paper")
+            st.text(p["abstract"])
+    rechecked = db.rows("SELECT paper_ref FROM exclusions WHERE active = 0")
+    if rechecked:
+        st.caption("Saved for later at first, then collected after new keywords were approved: "
+                   + ", ".join(e["paper_ref"] for e in rechecked))
 
 # ---------- History ----------
 

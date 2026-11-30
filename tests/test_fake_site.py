@@ -42,3 +42,16 @@ def test_open_paper_has_meta_tags():
 
 def test_unreleased_paper_is_404():
     assert client.get("/paper/syn-011").status_code == 404
+
+
+def test_highlight_marks_quotes_in_the_abstract():
+    quote = "The absence of a stopping cue meant that sessions ended only when an external interruption occurred."
+    r = client.get("/paper/syn-001", params={"highlight": [quote, "not in the abstract"]})
+    assert f"<mark>{quote}</mark>" in r.text
+    assert "<mark>not in the abstract</mark>" not in r.text
+    assert "<mark" not in client.get("/paper/syn-001").text
+
+
+def test_highlight_text_is_escaped():
+    r = client.get("/paper/syn-001", params={"highlight": "<script>alert(1)</script>"})
+    assert "<script>alert(1)" not in r.text

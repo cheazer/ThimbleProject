@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,7 +26,8 @@ CREATE TABLE IF NOT EXISTS exclusions (
 CREATE TABLE IF NOT EXISTS review_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT, paper_id TEXT, status TEXT,
     interpretation TEXT, warnings TEXT, decision TEXT, reviewer TEXT,
-    created_at TEXT, decided_at TEXT, applied INTEGER DEFAULT 0
+    created_at TEXT, decided_at TEXT, applied INTEGER DEFAULT 0,
+    stage TEXT DEFAULT 'new'
 );
 CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY, name TEXT, definition TEXT, status TEXT,
@@ -58,14 +60,33 @@ def now():
 
 
 def connect():
-    conn = sqlite3.connect(db_path())
+    conn = sqlite3.connect(db_path(), timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 
+@contextmanager
+def session():
+    """Open the database, commit or roll back, and always close the connection.
+
+    `with sqlite3.connect()` only commits. It leaves the file open, and on
+    Windows an open file cannot be deleted or replaced.
+    """
+    conn = connect()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
 def init_db():
-    with connect() as conn:
+    with session() as conn:
         conn.executescript(SCHEMA)
+        # databases made before the New stage existed get the column, and their open items count as new
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(review_items)")]
+        if "stage" not in cols:
+            conn.execute("ALTER TABLE review_items ADD COLUMN stage TEXT DEFAULT 'new'")
 
 
 def _decode(r):
@@ -77,7 +98,7 @@ def _decode(r):
 
 
 def rows(sql, params=()):
-    with connect() as conn:
+    with session() as conn:
         return [_decode(r) for r in conn.execute(sql, params).fetchall()]
 
 
@@ -87,7 +108,7 @@ def row(sql, params=()):
 
 
 def execute(sql, params=()):
-    with connect() as conn:
+    with session() as conn:
         cur = conn.execute(sql, params)
         return cur.lastrowid
 
@@ -115,11 +136,24 @@ def log(agent, action, paper_id=None, detail=""):
 
 # ---------- reset and seed ----------
 
+def wipe():
+    """Drop every table but keep the file. Deleting demo.db fails on Windows
+    whenever anything still has it open (PermissionError, WinError 32)."""
+    try:
+        with session() as conn:
+            names = [r["name"] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+            for name in names:  # names come from sqlite_master, not from outside
+                conn.execute('DROP TABLE IF EXISTS "' + name.replace('"', '""') + '"')
+    except sqlite3.DatabaseError as e:
+        if isinstance(e, sqlite3.OperationalError):
+            raise  # locked, read-only or unwritable: deleting would not help
+        db_path().unlink()  # the file is not a database at all, so replace it
+
+
 def reset_and_seed(site_url):
     """Wipe the database and load the seed taxonomy."""
-    path = db_path()
-    if path.exists():
-        path.unlink()
+    wipe()
     init_db()
     seed = json.loads((SEED_DIR / "taxonomy.json").read_text(encoding="utf-8"))
     sources = {s["id"]: s for s in seed["seed_sources"]}

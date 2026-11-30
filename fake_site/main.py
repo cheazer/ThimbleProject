@@ -13,7 +13,7 @@ import html
 import json
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 DATA = json.loads((Path(__file__).parent / "papers.json").read_text(encoding="utf-8"))
@@ -60,7 +60,30 @@ def listing():
     return page("Latest papers", body)
 
 
-def paper_html(p):
+def marked(text, quotes):
+    """Escape text and wrap each quote that appears in it word for word in <mark>."""
+    text = " ".join(text.split())
+    spans = []
+    for q in quotes:
+        q = " ".join(q.split())
+        at = text.find(q) if q else -1
+        if at >= 0:
+            spans.append((at, at + len(q)))
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    out, pos = [], 0
+    for a, b in merged:
+        out.append(html.escape(text[pos:a]) + "<mark>" + html.escape(text[a:b]) + "</mark>")
+        pos = b
+    out.append(html.escape(text[pos:]))
+    return "".join(out)
+
+
+def paper_html(p, highlight=()):
     coll = COLLECTIONS[p["collection"]]
     metas = [
         ("citation_title", p["title"]),
@@ -79,10 +102,11 @@ def paper_html(p):
         f"<h1>{html.escape(p['title'])}</h1>{notice}"
         f"<p class='authors'>{html.escape(', '.join(p['authors']))} (invented authors)</p>"
         f"<p>{html.escape(coll['name'])}, published {p['published']}, DOI {p['doi']}</p>"
-        f"<section id='abstract'><h2>Abstract</h2><p>{html.escape(p['abstract'])}</p></section>"
+        f"<section id='abstract'><h2>Abstract</h2><p>{marked(p['abstract'], highlight) if highlight else html.escape(p['abstract'])}</p></section>"
         "<section id='fulltext'><h2>Full text</h2><p>Full text is not part of this demo.</p></section>"
     )
-    return f"<!doctype html><html><head><meta charset='utf-8'>{meta_tags}<title>{html.escape(p['title'])}</title></head><body>{BANNER}{body}</body></html>"
+    style = "<style>mark{background:#FFE066;padding:0 .1em}</style>" if highlight else ""
+    return f"<!doctype html><html><head><meta charset='utf-8'>{meta_tags}{style}<title>{html.escape(p['title'])}</title></head><body>{BANNER}{body}</body></html>"
 
 
 def get_released(paper_id, collection):
@@ -93,16 +117,19 @@ def get_released(paper_id, collection):
 
 
 @app.get("/paper/{paper_id}", response_class=HTMLResponse)
-def open_paper(paper_id: str):
+def open_paper(paper_id: str, highlight: list[str] = Query(default=[])):
+    """Optional ?highlight=... (repeatable) marks those sentences in the abstract, so a reviewer
+    can see what a quote refers to."""
     p = get_released(paper_id, "ojss")
-    return HTMLResponse(paper_html(p), headers={"tdm-reservation": "0"})
+    return HTMLResponse(paper_html(p, [q[:600] for q in highlight[:10]]), headers={"tdm-reservation": "0"})
 
 
 @app.get("/premium/paper/{paper_id}", response_class=HTMLResponse)
-def premium_paper(paper_id: str):
+def premium_paper(paper_id: str, highlight: list[str] = Query(default=[])):
     p = get_released(paper_id, "spp")
     return HTMLResponse(
-        paper_html(p), headers={"tdm-reservation": "1", "tdm-policy": "/terms"}
+        paper_html(p, [q[:600] for q in highlight[:10]]),
+        headers={"tdm-reservation": "1", "tdm-policy": "/terms"},
     )
 
 
