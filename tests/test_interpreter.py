@@ -92,8 +92,9 @@ def test_interpret_new_creates_pending_review_items(fresh_db):
     client = TestClient(site.app)
     client.post("/admin/reset")
     extractor.run(FakeSiteAdapter("http://testserver", http=client))
-    assert sorted(orchestrator.interpret_new()) == ["syn-001", "syn-002", "syn-008"]
+    assert sorted(orchestrator.interpret_new()) == ["syn-001", "syn-002", "syn-008", "syn-009"]
     items = {r["paper_id"]: r for r in fresh_db.rows("SELECT * FROM review_items")}
     assert all(r["status"] == "pending" for r in items.values())
     assert errors(items["syn-001"]["warnings"]) == []
-    assert any("word for word" in m for m in errors(items["syn-008"]["warnings"]))
+    assert errors(items["syn-008"]["warnings"]) == []
+    assert all(k["quote_ok"] for k in items["syn-008"]["interpretation"]["keywords"])

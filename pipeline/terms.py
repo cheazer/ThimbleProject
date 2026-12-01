@@ -31,10 +31,14 @@ def match_terms(text, terms):
 
 def refresh():
     """Store a snapshot of the current terms and log what changed."""
-    old = set(db.get_setting("search_terms_snapshot", []))
+    old_list = db.get_setting("search_terms_snapshot", [])
+    old = set(old_list)
     new = [t["term"] for t in search_terms()]
     added = [t for t in new if t not in old]
+    removed = [t for t in old_list if t not in set(new)]
     db.set_setting("search_terms_snapshot", new)
     if added:
         db.log("updater", "search terms refreshed", detail="Added: " + ", ".join(added))
+    if removed:
+        db.log("updater", "search terms refreshed", detail="Removed: " + ", ".join(removed))
     return added

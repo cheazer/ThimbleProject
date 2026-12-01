@@ -3,6 +3,9 @@
 Runs only on review items a human approved. Adds each accepted keyword to the
 category the reviewer chose for it, with citations, creates new categories as
 "candidate", links provisions, bumps the version and refreshes the search terms.
+
+A person can also edit the taxonomy by hand: add keywords, suggest a new category
+(it starts as a candidate, like one suggested from a paper) and remove keywords.
 """
 
 import re
@@ -62,6 +65,8 @@ def apply(item_id):
 
     # 2. keywords the reviewer accepted, each with a citation and its quote
     quotes = {k["term"]: k["quote"] for k in interp["keywords"]}
+    by_reviewer = {a["term"] for a in decision.get("added_keywords") or []}
+    quotes.update({a["term"]: a["quote"] for a in decision.get("added_keywords") or []})
     for term in decision["keywords"]:
         cat_id = resolve(per_keyword.get(term, main))
         kw_cite = dict(cite, quote=quotes.get(term, ""))
@@ -74,7 +79,8 @@ def apply(item_id):
         else:
             db.execute("INSERT INTO keywords(term, category_id, citations, origin, added_at) "
                        "VALUES(?,?,?,?,?)", (term, cat_id, db.dumps([kw_cite]),
-                                             f"approved from {paper['id']}", db.now()))
+                                             f"{'added by hand' if term in by_reviewer else 'approved'} "
+                                             f"from {paper['id']}", db.now()))
             changes.append(f"keyword '{term}' added under {cat_id}")
 
     # 3. provision link ("may be relevant", never a finding), on the main category if it got a keyword
@@ -136,5 +142,123 @@ def promote(cat_id, reviewer):
     db.execute("UPDATE categories SET status = 'canonical' WHERE id = ?", (cat_id,))
     version = bump_version()
     db.log("reviewer", "promoted category", detail=f"{cat_id} to canonical by {reviewer or 'anonymous'}")
+    db.log("updater", "version bumped", detail=f"Taxonomy version {version}")
+    return version
+
+
+# ---------- edits by hand ----------
+
+MAX_TERMS = 20
+
+
+def split_terms(text):
+    """Keywords typed in one box: separated by commas or new lines, trimmed, each one once."""
+    out, seen = [], set()
+    for part in re.split(r"[,\n]+", text or ""):
+        term = " ".join(part.split())
+        if term and term.lower() not in seen:
+            seen.add(term.lower())
+            out.append(term)
+    return out
+
+
+def _manual_cite(reviewer, source):
+    """Keywords added by hand cite the person, and the source they gave if any."""
+    title = f"Added by {reviewer or 'anonymous'}"
+    source = " ".join((source or "").split())[:200]
+    return {"paper_id": "manual", "doi": "", "title": title + (f": {source}" if source else "")}
+
+
+def _new_terms(text):
+    """The keywords in the text, checked. Nothing is added unless every one passes."""
+    items = split_terms(text)
+    if not items:
+        raise ValueError("Type at least one keyword")
+    if len(items) > MAX_TERMS:
+        raise ValueError(f"Add at most {MAX_TERMS} keywords at a time")
+    for t in items:
+        if len(t) > 80:
+            raise ValueError(f"'{t[:30]}...' is too long, a keyword can be at most 80 characters")
+        hit = db.row("SELECT c.name FROM keywords k JOIN categories c ON c.id = k.category_id "
+                     "WHERE lower(k.term) = lower(?)", (t,))
+        if hit:
+            raise ValueError(f"'{t}' is already in the taxonomy, under {hit['name']}")
+    return items
+
+
+def _insert_keywords(items, category_id, cite):
+    for t in items:
+        db.execute("INSERT INTO keywords(term, category_id, citations, origin, added_at) VALUES(?,?,?,?,?)",
+                   (t, category_id, db.dumps([cite]), "added by hand", db.now()))
+
+
+def add_keywords(text, category_id, reviewer, source=""):
+    """A person adds keywords to an existing category. Returns the terms added and the new version."""
+    if db.row("SELECT id FROM categories WHERE id = ?", (category_id,)) is None:
+        raise ValueError("Pick a category")
+    items = _new_terms(text)
+    _insert_keywords(items, category_id, _manual_cite(reviewer, source))
+    version = bump_version()
+    db.log("reviewer", "added keywords", detail=f"{', '.join(items)} under {category_id} by {reviewer or 'anonymous'}")
+    db.log("updater", "version bumped", detail=f"Taxonomy version {version}")
+    terms.refresh()
+    return items, version
+
+
+def suggest_category(name, definition, text, reviewer, source=""):
+    """A person suggests a new category with its first keywords. It starts as a candidate, so it
+    still has to be promoted. Returns the category id and the new version."""
+    name = " ".join((name or "").split())
+    definition = " ".join((definition or "").split())
+    cat_id = slug(name)
+    if not name or not cat_id:
+        raise ValueError("Give the category a name, using letters or numbers")
+    if len(name) > 80:
+        raise ValueError("A category name can be at most 80 characters")
+    if not definition:
+        raise ValueError("Add a short definition, a category needs one before it can be promoted")
+    if len(definition) > 600:
+        raise ValueError("A definition can be at most 600 characters")
+    if db.row("SELECT id FROM categories WHERE id = ? OR lower(name) = lower(?)", (cat_id, name)):
+        raise ValueError("There is already a category with that name")
+    items = _new_terms(text)
+    cite = _manual_cite(reviewer, source)
+    db.execute("INSERT INTO categories VALUES(?,?,?,?,?,?,?,?)",
+               (cat_id, name, definition, "candidate", db.dumps([cite]), db.dumps([]),
+                f"suggested by {reviewer or 'anonymous'}", db.now()))
+    _insert_keywords(items, cat_id, cite)
+    version = bump_version()
+    db.log("reviewer", "suggested category", detail=f"{name} ({cat_id}) with {', '.join(items)} "
+                                                    f"by {reviewer or 'anonymous'}")
+    db.log("updater", "version bumped", detail=f"Taxonomy version {version}")
+    terms.refresh()
+    return cat_id, version
+
+
+def remove_keywords(ids, reviewer):
+    """A person removes keywords. They also leave the search terms. Returns the terms and the new version."""
+    found = [k for k in (db.row("SELECT * FROM keywords WHERE id = ?", (int(i),)) for i in ids) if k]
+    if not found:
+        raise ValueError("Pick at least one keyword to remove")
+    for k in found:
+        db.execute("DELETE FROM keywords WHERE id = ?", (k["id"],))
+    version = bump_version()
+    detail = ", ".join(f"{k['term']} ({k['category_id']})" for k in found)
+    db.log("reviewer", "removed keywords", detail=f"{detail} by {reviewer or 'anonymous'}")
+    db.log("updater", "version bumped", detail=f"Taxonomy version {version}")
+    terms.refresh()
+    return [k["term"] for k in found], version
+
+
+def remove_empty_category(cat_id, reviewer):
+    """Take back a suggested category that has no keywords left. Canonical categories stay."""
+    c = db.row("SELECT * FROM categories WHERE id = ?", (cat_id,))
+    if c is None or c["status"] != "candidate":
+        raise ValueError(f"{cat_id} is not a suggested category")
+    if db.row("SELECT id FROM keywords WHERE category_id = ?", (cat_id,)):
+        raise ValueError("Remove its keywords first")
+    db.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
+    version = bump_version()
+    db.log("reviewer", "removed suggested category", detail=f"{cat_id} by {reviewer or 'anonymous'}")
     db.log("updater", "version bumped", detail=f"Taxonomy version {version}")
     return version

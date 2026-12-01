@@ -13,10 +13,6 @@ from bs4 import BeautifulSoup
 USER_AGENT = "FairDigitDemoBot/0.1 (classroom demo)"
 
 
-class TDMOptOut(Exception):
-    """Raised when a page says text and data mining is reserved."""
-
-
 class SourceAdapter:
     """Interface every source adapter follows."""
 
@@ -29,7 +25,10 @@ class SourceAdapter:
         raise NotImplementedError
 
     def tdm_check(self, ref):
-        """Return (allowed, signals). signals lists every opt-out found."""
+        """Return (allowed, signals). signals lists every opt-out found.
+
+        The collector does not act on this: we mine under Article 3 of the DSM Directive.
+        """
         raise NotImplementedError
 
 
@@ -83,7 +82,6 @@ class FakeSiteAdapter(SourceAdapter):
         rule = tdmrep_rule_for(path, self.tdmrep())
         if rule and rule.get("tdm-reservation") == 1:
             signals.append(f"tdmrep.json tdm-reservation=1 for {rule['location']}")
-        # The tdm-reservation header is checked in fetch(), on the page response itself
         return (not signals, signals)
 
     # ---------- listing and fetching ----------
@@ -107,8 +105,6 @@ class FakeSiteAdapter(SourceAdapter):
     def fetch(self, ref):
         r = self._get(ref["url"])
         r.raise_for_status()
-        if r.headers.get("tdm-reservation") == "1":
-            raise TDMOptOut("tdm-reservation: 1 header")
         soup = BeautifulSoup(r.text, "html.parser")
 
         def meta(name):

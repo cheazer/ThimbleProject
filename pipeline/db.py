@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS review_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT, paper_id TEXT, status TEXT,
     interpretation TEXT, warnings TEXT, decision TEXT, reviewer TEXT,
     created_at TEXT, decided_at TEXT, applied INTEGER DEFAULT 0,
-    stage TEXT DEFAULT 'new'
+    stage TEXT DEFAULT 'review'
 );
 CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY, name TEXT, definition TEXT, status TEXT,
@@ -83,10 +83,11 @@ def session():
 def init_db():
     with session() as conn:
         conn.executescript(SCHEMA)
-        # databases made before the New stage existed get the column, and their open items count as new
+        # older databases get the stage column, and papers still in the old New papers step move to review
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(review_items)")]
         if "stage" not in cols:
-            conn.execute("ALTER TABLE review_items ADD COLUMN stage TEXT DEFAULT 'new'")
+            conn.execute("ALTER TABLE review_items ADD COLUMN stage TEXT DEFAULT 'review'")
+        conn.execute("UPDATE review_items SET stage = 'review' WHERE stage = 'new'")
 
 
 def _decode(r):

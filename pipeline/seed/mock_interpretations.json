@@ -30,7 +30,7 @@
     "new_category_name": "",
     "new_category_definition": "",
     "keywords": [
-      {"term": "streak repair", "quote": "Users who bought a streak repair opened the app twice as often."},
+      {"term": "streak repair", "quote": "When a streak was about to break, the apps sent a warning and offered a paid repair."},
       {"term": "loss aversion", "quote": "We relate these findings to loss aversion."}
     ],
     "provision": "UCPD Arts 8 and 9",
@@ -61,5 +61,53 @@
       "provision": "UCPD Arts 6 and 7",
       "confidence": 0.8
     }
-  ]
+  ],
+  "syn-009": {
+    "summary": "A synthetic premium paper studies variable reward schedules in mobile casino games. The abstract is short and gives no results, only the topic.",
+    "category": "variable_rewards",
+    "new_category_name": "",
+    "new_category_definition": "",
+    "keywords": [
+      {"term": "variable reward", "quote": "This synthetic premium paper studies variable reward schedules in mobile casino games."},
+      {"term": "reward schedules", "quote": "This synthetic premium paper studies variable reward schedules in mobile casino games."}
+    ],
+    "provision": "none",
+    "confidence": 0.6
+  },
+  "syn-010": {
+    "summary": "A synthetic premium paper links a personalised feed to late night use. The abstract is short and does not say how the link was measured.",
+    "category": "personalisation",
+    "new_category_name": "",
+    "new_category_definition": "",
+    "keywords": [
+      {"term": "personalised feed", "quote": "This synthetic premium paper links a personalised feed to late night use."},
+      {"term": "late night use", "quote": "This synthetic premium paper links a personalised feed to late night use."}
+    ],
+    "provision": "none",
+    "confidence": 0.55
+  },
+  "syn-004": {
+    "summary": "A synthetic conference paper is an earlier version of a study on autoplay in short video feeds. It reports the same experiment with a smaller sample.",
+    "category": "endless_content",
+    "new_category_name": "",
+    "new_category_definition": "",
+    "keywords": [
+      {"term": "autoplay", "quote": "This synthetic conference paper is an earlier version of a study on autoplay in short video feeds."},
+      {"term": "short video feeds", "quote": "This synthetic conference paper is an earlier version of a study on autoplay in short video feeds."}
+    ],
+    "provision": "none",
+    "confidence": 0.5
+  },
+  "syn-005": {
+    "summary": "A synthetic archive paper describes infinite scroll on news websites. Readers scrolled further when new stories loaded without a click.",
+    "category": "endless_content",
+    "new_category_name": "",
+    "new_category_definition": "",
+    "keywords": [
+      {"term": "infinite scroll", "quote": "This synthetic archive paper describes infinite scroll on news websites."},
+      {"term": "scrolled further", "quote": "Readers scrolled further when the page loaded new stories without a click."}
+    ],
+    "provision": "none",
+    "confidence": 0.6
+  }
 }

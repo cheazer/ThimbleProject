@@ -25,9 +25,9 @@ def interpret_new():
             db.log("interpreter", "retry", pid, msg)
 
         result, warnings = interpreter.interpret(p, categories, log=on_retry)
-        db.execute("INSERT INTO review_items(paper_id, status, interpretation, warnings, created_at) "
-                   "VALUES(?,?,?,?,?)",
-                   (p["id"], "pending", db.dumps(result), db.dumps(warnings), db.now()))
+        db.execute("INSERT INTO review_items(paper_id, status, interpretation, warnings, created_at, stage) "
+                   "VALUES(?,?,?,?,?,?)",
+                   (p["id"], "pending", db.dumps(result), db.dumps(warnings), db.now(), "review"))
         errors = sum(w["level"] == "error" for w in warnings)
         db.log("interpreter", "proposed", p["id"],
                f"mode={llm.mode()}, category={result['category'] or '?'}, "
@@ -35,6 +35,20 @@ def interpret_new():
                f"{len(warnings) - errors} warnings")
         done.append(p["id"])
     return done
+
+
+def send_screened_to_review(paper_ref, reviewer, http=None):
+    """Collect a paper that screening left out and put it in the review queue.
+
+    The reviewer sees a warning on it. Returns the reason screening had given.
+    """
+    reason = extractor.include_anyway(FakeSiteAdapter(site_url(), http=http), paper_ref, reviewer)
+    interpret_new()
+    item = db.row("SELECT id, warnings FROM review_items WHERE paper_id = ?", (paper_ref,))
+    note = {"level": "warning", "message": f"Screening had left this paper out: {extractor.REASONS[reason]}. "
+                                          f"{reviewer or 'Someone'} sent it to review."}
+    db.execute("UPDATE review_items SET warnings = ? WHERE id = ?", (db.dumps([note] + item["warnings"]), item["id"]))
+    return reason
 
 
 def run_pipeline(http=None):

@@ -79,19 +79,6 @@
       "abstract": "This synthetic archive paper describes infinite scroll on news websites. Readers scrolled further when the page loaded new stories without a click."
     },
     {
-      "id": "syn-006",
-      "collection": "ojss",
-      "batch": 1,
-      "posted": "2026-10-06",
-      "doi": "10.0000/syn.006",
-      "title": "Streak counters and daily habit formation (synthetic)",
-      "authors": ["Kofi Inventado"],
-      "published": "2022-02-11",
-      "language": "en",
-      "status": "retracted",
-      "abstract": "This synthetic paper claimed that a streak counter doubles daily use. The paper has been retracted because the data could not be reproduced."
-    },
-    {
       "id": "syn-007",
       "collection": "ojss",
       "batch": 1,

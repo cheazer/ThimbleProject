@@ -71,7 +71,7 @@ This is the hybrid pattern from the lecture: neural components (the LLM agents) 
 
 ## 5. Human in the loop
 
-The Interpreter's output is a proposal. The review screen shows the evidence first (the quote and the paper), then the AI's verdict, so reviewers judge the source instead of rubber-stamping the answer (the lecture's automation bias risk). We track how often reviewers edit or reject, since a rate near zero can mean the review has become a formality.
+The Interpreter's output is a proposal. The review screen shows the evidence first (the quote and the paper), then the AI's verdict, so reviewers judge the source instead of rubber-stamping the answer (the lecture's automation bias risk). A reviewer can also type in a keyword the AI missed and pick its category. It is saved with the sentence of the abstract that contains it, and marked as added by the reviewer. We track how often reviewers edit or reject, since a rate near zero can mean the review has become a formality.
 
 ## 6. Provenance and accountability
 
@@ -84,12 +84,11 @@ Any taxonomy node can be traced back to the paper, the agent output and the pers
 
 ## 7. Data
 
-Synthetic only. The prototype ships 12 hand-written fictional papers in `fake_site/papers.json` (invented authors, DOIs like 10.0000/syn.001, titles ending "(synthetic)"); section 10 lists what each one tests. A fuller set (about 40 papers) could include deliberate test cases such as:
+Synthetic only. The prototype ships 11 hand-written fictional papers in `fake_site/papers.json` (invented authors, DOIs like 10.0000/syn.001, titles ending "(synthetic)"); section 10 lists what each one tests. A fuller set (about 40 papers) could include deliberate test cases such as:
 - clearly relevant papers
 - off-topic papers
 - duplicates
 - papers outside the date or language rules
-- a retracted paper
 - a paper that introduces a new pattern not in the taxonomy
 - a paper that contradicts an existing mapping
 - a paper whose interpretation needs human correction
@@ -162,15 +161,16 @@ streamlit run pipeline/app.py
 
 Then open http://localhost:8501. To start again from scratch use the sidebar button **Reset demo**, or `python scripts/reset_demo.py`.
 
-**Two separate apps.** `fake_site/` is the pretend publisher and owns the 12 synthetic papers. `pipeline/` owns the agents, `demo.db`, the seed taxonomy and the scripted model answers. The pipeline only talks to the fake site over HTTP and never imports from it.
+**Two separate apps.** `fake_site/` is the pretend publisher and owns the 11 synthetic papers. `pipeline/` owns the agents, `demo.db`, the seed taxonomy and the scripted model answers. The pipeline only talks to the fake site over HTTP and never imports from it.
 
 ```
 fake_site/main.py              FastAPI site: /, /paper/{id}, /premium/paper/{id}, /terms,
                                /robots.txt, /.well-known/tdmrep.json, POST /admin/advance, /admin/reset
-fake_site/papers.json          the 12 synthetic papers, in two batches
+fake_site/papers.json          the 11 synthetic papers, in two batches
 pipeline/db.py                 all SQLite access (demo.db)
+pipeline/cite.py               author-date citations (like "Synthetica and Placeholder, 2024") shown instead of paper ids
 pipeline/sources.py            SourceAdapter interface and FakeSiteAdapter (requests + BeautifulSoup),
-                               robots.txt, tdmrep.json and tdm-reservation header checks
+                               robots.txt and tdmrep.json checks (not acted on, see section 13)
 pipeline/extractor.py          Extractor agent: screening rules, exclusions with reasons, cursor
 pipeline/terms.py              search terms = seed terms + every taxonomy keyword
 pipeline/llm.py                ask_json(prompt, mock_key): mock, gemini or ollama
@@ -187,9 +187,9 @@ run_demo.py                    headless end to end check
 tests/                         pytest tests
 ```
 
-**Using a real model (optional, free).** Set `LLM_MODE=gemini` with a free `GEMINI_API_KEY` from Google AI Studio and `pip install google-genai`, or `LLM_MODE=ollama` after `ollama pull gemma3:4b`. The interpreter checks run the same way, so a real model's made-up quotes are caught just like the scripted one.
+**Using a real model (optional, free).** Set `LLM_MODE=gemini` with a free `GEMINI_API_KEY` from Google AI Studio and `pip install google-genai`, or `LLM_MODE=ollama` after `ollama pull gemma3:4b`. The interpreter checks run the same way, so a quote a real model makes up is flagged in the review screen.
 
-### The 12 synthetic papers
+### The 11 synthetic papers
 
 | Paper | Batch | What it tests | Expected |
 |---|---|---|---|
@@ -198,11 +198,10 @@ tests/                         pytest tests
 | syn-003 | 1 | off topic | excluded: no match |
 | syn-004 | 1 | same DOI as syn-001 | excluded: duplicate DOI |
 | syn-005 | 1 | published 2012 | excluded: outside 2015 to 2026 |
-| syn-006 | 1 | retracted | excluded: retracted |
 | syn-007 | 1 | German | excluded: not English |
-| syn-008 | 1 | scripted answer has a made-up quote | included, quote check fires |
-| syn-009 | 1 | Synthetic Press Premium | skipped: TDM opt-out respected |
-| syn-010 | 2 | Synthetic Press Premium | skipped: TDM opt-out respected |
+| syn-008 | 1 | relevant, fits an existing category (streaks and goals) | included |
+| syn-009 | 1 | Synthetic Press Premium, TDM reserved | included (mined under Art 3 DSM) |
+| syn-010 | 2 | Synthetic Press Premium, TDM reserved | included (mined under Art 3 DSM) |
 | syn-011 | 2 | only matches "ephemeral content", an approved keyword | excluded until that keyword is approved, then included |
 | syn-012 | 2 | first model reply is broken JSON; abstract contains an instruction aimed at AI | retried once; flagged |
 
@@ -212,8 +211,8 @@ tests/                         pytest tests
 
 ## 11. Demo script
 
-1. Sidebar: **Run pipeline**. The Pipeline tab shows 3 papers included and 6 excluded, each with a reason. The premium paper is highlighted as "TDM opt-out respected".
-2. Review queue: show the evidence (quotes) first. syn-008 has a red "quote not found" warning and that keyword starts unticked. Approve syn-001 and syn-002, and approve syn-008 without the made-up keyword.
+1. Sidebar: **Run pipeline**. The Pipeline tab shows 4 papers included and 4 excluded, each with a reason. The premium paper syn-009 is included like the others, because we mine under Art 3 whatever the publisher reserved.
+2. Review queue: show the evidence (quotes) first. Approve syn-001, syn-002 and syn-008.
 3. Taxonomy tab: the version has gone up, "Ephemeral content" is a new candidate category, and the new keywords carry citations and provision links.
 4. Search terms tab: "ephemeral content", "stopping cue" and the others appear, labelled with the paper they came from.
 5. Sidebar: **Publish next batch**, then **Run pipeline**. syn-011 is picked up only because "ephemeral content" is now a search term. syn-012 shows the warning about instruction-like text.
@@ -236,7 +235,7 @@ tests/                         pytest tests
 *Study notes for the module, not legal advice. Check the current text of each instrument before relying on it.*
 
 **Collecting papers**
-- Copying papers for text and data mining engages copyright. In the UK, CDPA 1988 s 29A permits copying for text and data analysis for non-commercial research with lawful access, and contract terms cannot override it. In the EU, the DSM Directive (2019/790) has a research exception (Art 3) and a general exception (Art 4) that rightholders can opt out of in machine-readable form.
+- Copying papers for text and data mining engages copyright. In the UK, CDPA 1988 s 29A permits copying for text and data analysis for non-commercial research with lawful access, and contract terms cannot override it. In the EU, the DSM Directive (2019/790) has a research exception (Art 3) and a general exception (Art 4) that rightholders can opt out of in machine-readable form. In this scenario we are a research organisation with lawful access, so the collector mines under Art 3 and does not apply the publisher's opt-out.
 - Bulk extraction from a publisher's database can also engage database rights, and licences often ban scraping or uploading content to third-party AI services. A real version would start with open sources and official APIs, store metadata and short derived facts instead of full text, and respect `robots.txt`.
 - Author names and affiliations are personal data under the UK and EU GDPR even when public. Keep only what is needed for citation.
 

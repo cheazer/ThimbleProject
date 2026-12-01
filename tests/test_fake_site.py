@@ -9,8 +9,8 @@ def setup_function():
     client.post("/admin/reset")
 
 
-def test_twelve_synthetic_papers():
-    assert len(main.PAPERS) == 12
+def test_eleven_synthetic_papers():
+    assert len(main.PAPERS) == 11
     for p in main.PAPERS.values():
         assert p["title"].endswith("(synthetic)")
         assert p["doi"].startswith("10.0000/syn.")

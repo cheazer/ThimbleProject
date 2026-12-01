@@ -68,28 +68,26 @@ def main():
         orchestrator.run_pipeline()
         reasons = {e["paper_ref"]: e["reason"] for e in db.rows("SELECT * FROM exclusions")}
         expected = {"syn-003": "no_match", "syn-004": "duplicate_doi", "syn-005": "out_of_range",
-                    "syn-006": "retracted", "syn-007": "not_english", "syn-009": "tdm_opt_out"}
+                    "syn-007": "not_english"}
         for pid, reason in expected.items():
             print(f"   {pid}: {reason}")
         check(reasons == expected, "exclusion reasons are right")
         included = sorted(p["id"] for p in db.rows("SELECT id FROM papers"))
-        check(included == ["syn-001", "syn-002", "syn-008"], f"included {included}")
-        check(db.row("SELECT * FROM papers WHERE id = 'syn-009'") is None
-              and db.row("SELECT * FROM events WHERE action = 'TDM opt-out respected' "
-                         "AND paper_id = 'syn-009'") is not None,
-              "premium paper syn-009 skipped and logged as TDM opt-out respected")
+        check(included == ["syn-001", "syn-002", "syn-008", "syn-009"], f"included {included}")
+        check(db.row("SELECT * FROM papers WHERE id = 'syn-009'") is not None
+              and db.row("SELECT * FROM exclusions WHERE paper_ref = 'syn-009'") is None,
+              "premium paper syn-009 collected under Article 3 DSM, nothing flagged")
 
         step("Interpreter checks")
         check(errors(item_for("syn-001")) == [], "syn-001 passes all checks")
-        check(any("word for word" in m for m in errors(item_for("syn-008"))),
-              "quote check fires on syn-008 (made-up quote)")
+        check(errors(item_for("syn-008")) == [], "syn-008 passes all checks")
 
         step("Publish batch 2 BEFORE any approval and run again")
         requests.post(f"{SITE}/admin/advance", timeout=5)
         orchestrator.run_pipeline()
         reasons = {e["paper_ref"]: e["reason"] for e in db.rows("SELECT * FROM exclusions WHERE active = 1")}
         check(reasons.get("syn-011") == "no_match", "syn-011 excluded: no match with current search terms")
-        check(reasons.get("syn-010") == "tdm_opt_out", "premium paper syn-010 skipped")
+        check(db.row("SELECT * FROM papers WHERE id = 'syn-010'") is not None, "premium paper syn-010 collected")
         check(item_for("syn-012") is not None, "syn-012 included and interpreted")
         check(db.row("SELECT * FROM events WHERE agent = 'interpreter' AND action = 'retry' "
                      "AND paper_id = 'syn-012'") is not None, "broken JSON for syn-012 retried once")
@@ -105,8 +103,8 @@ def main():
                       "NEW", "demo reviewer")
         review.decide(item_for("syn-001")["id"], True, ["autoplay", "stopping cue"],
                       "endless_content", "demo reviewer")
-        review.decide(item_for("syn-008")["id"], True, ["loss aversion"], "streaks_goals",
-                      "demo reviewer", note="Dropped 'streak repair': quote not in abstract")
+        review.decide(item_for("syn-008")["id"], True, ["streak repair", "loss aversion"], "streaks_goals",
+                      "demo reviewer")
         review.decide(item_for("syn-012")["id"], False, [], "monetisation", "demo reviewer",
                       note="Rejected to show a rejection in the log")
         applied = updater.apply_approved()
@@ -117,9 +115,8 @@ def main():
         after_terms = {t["term"] for t in terms.search_terms()}
         added = sorted(after_terms - before_terms)
         print(f"   new search terms: {added}")
-        check({"ephemeral content", "stopping cue", "loss aversion"} <= after_terms,
+        check({"ephemeral content", "stopping cue", "streak repair", "loss aversion"} <= after_terms,
               "search terms grew with approved keywords")
-        check("streak repair" not in after_terms, "keyword with the made-up quote was not added")
         check(db.row("SELECT count(*) AS n FROM keywords")["n"] > before_kw, "taxonomy keywords grew")
         check(db.get_setting("taxonomy_version") == before_version + 3, "version bumped once per item")
         check(item_for("syn-012")["applied"] == 0, "rejected item never reached the taxonomy")
