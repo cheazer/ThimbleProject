@@ -810,7 +810,7 @@ def taxonomy_dot(rows, show_keywords=True, as_tree=False):
     for i, (c, mine) in enumerate(rows):
         candidate = c["status"] == "candidate"
         style = "rounded,dashed,filled" if candidate else "rounded,filled"
-        label = f'{dot_label(c["name"], wrap)}\\n{len(mine)} keyword{"s" if len(mine) != 1 else ""}'
+        label = dot_label(c["name"], wrap)
         tip = dot_label(c["definition"] or "No definition yet", limit=300)
         out.append(f'  c{i} [label="{label}", tooltip="{tip}", style="{style}", color="#2B44C7", penwidth=1.6, '
                    'fontname="Helvetica-Bold", fontsize=14];')
@@ -846,8 +846,7 @@ KEY_HTML = """
       <span><b>Dashed line</b> on the map links the centre to a candidate category. Solid lines link
       canonical categories.</span></div>
     <div class="key-row"><span class="key-sample"><span class="key-box root"></span></span>
-      <span><b>Dark box</b> at the centre of the map is the whole taxonomy and its version number. The number
-      on each category is how many keywords it has.</span></div>
+      <span><b>Dark box</b> at the centre of the map is the whole taxonomy and its version number.</span></div>
   </div>
   <div class="muted" style="margin-top:.9rem">On the map, hover over a category for its definition or over a
   keyword for the papers that cited it.</div>
